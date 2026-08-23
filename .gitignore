@@ -1,2 +1,10 @@
 /Cs41_Liquid_Instructions.pdf
 /ECN-2 Color Motion Picture Film.md
+/data/*.db
+/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store

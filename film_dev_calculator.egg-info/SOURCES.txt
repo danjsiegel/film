@@ -1,0 +1,10 @@
+README.md
+app.py
+db.py
+pyproject.toml
+film_dev_calculator.egg-info/PKG-INFO
+film_dev_calculator.egg-info/SOURCES.txt
+film_dev_calculator.egg-info/dependency_links.txt
+film_dev_calculator.egg-info/entry_points.txt
+film_dev_calculator.egg-info/requires.txt
+film_dev_calculator.egg-info/top_level.txt

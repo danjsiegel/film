@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "film-dev-calculator"
+version = "0.1.0"
+description = "Streamlit app for C-41 film development with Cinestill liquid chemistry"
+requires-python = ">=3.11"
+dependencies = [
+    "streamlit>=1.30.0",
+]
+
+[project.scripts]
+film = "app:main"
+
+[tool.setuptools]
+py-modules = ["app", "db"]
