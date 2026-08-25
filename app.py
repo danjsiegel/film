@@ -16,29 +16,65 @@ from db import (
     log_roll,
 )
 
-DATA_PATH = os.path.join(os.path.dirname(__file__), "data", "cinestill_c41.json")
+@st.cache_data(ttl="1h", max_entries=10)
+def load_c41_data() -> dict:
+    data_path = os.path.join(os.path.dirname(__file__), "data", "cinestill_c41.json")
+    with open(data_path, "r") as f:
+        return json.load(f)
 
-with open(DATA_PATH, "r") as f:
-    C41 = json.load(f)
+C41 = load_c41_data()
 
 st.set_page_config(
     page_title="Film Dev Deck",
     layout="wide",
-    page_icon="🎞️",
+    page_icon=":material/movie:",
     initial_sidebar_state="collapsed",
 )
 
-if "db_initialized" not in st.session_state:
+st.session_state.setdefault("db_initialized", False)
+st.session_state.setdefault("safelight", False)
+st.session_state.setdefault("enabled_steps", set())
+st.session_state.setdefault("pre_soak_enabled", True)
+
+if not st.session_state.db_initialized:
     create_tables()
     st.session_state.db_initialized = True
-if "safelight" not in st.session_state:
-    st.session_state.safelight = False
-if "enabled_steps" not in st.session_state:
+
+if not st.session_state.enabled_steps:
     st.session_state.enabled_steps = {
         s["name"]
         for s in C41["process_steps"]
         if s["name"] != "Pre-Soak (Optional)"
     }
+
+if st.session_state.safelight:
+    st.markdown(
+        """
+        <style>
+        [data-testid="stAppViewContainer"] { background: #1a0505 !important; }
+        [data-testid="stHeader"] { background: #2d0a0a !important; }
+        [data-testid="stToolbar"] { color: #ff8a80 !important; }
+        .stMetric { background: #2d0a0a !important; border: 1px solid #5d1a1a !important; }
+        .stMetric label { color: #ff8a80 !important; }
+        .stMetric [data-testid="stMetricValue"] { color: #ff5252 !important; }
+        .stMetric [data-testid="stMetricDelta"] { color: #ff8a80 !important; }
+        .stSelectbox label, .stSlider label { color: #ff8a80 !important; }
+        .stButton button { background: #5d1a1a !important; color: #ff5252 !important; }
+        .stButton button[data-testid="baseButton-primary"] { background: #b71c1c !important; color: #fff !important; }
+        h1, h2, h3, p, .stMarkdown { color: #ff5252 !important; }
+        [data-testid="stDivider"] { border-color: #5d1a1a !important; }
+        [data-testid="stSidebar"] { background: #1a0505 !important; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div style="background:#b71c1c;color:#fff;padding:6px 12px;border-radius:6px;'
+        'font-size:14px;font-weight:600;text-align:center;margin-bottom:12px;">'
+        '👁️ Safelight mode active — red light only'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
 
 def get_volume_key(volume_ml: int) -> str:
@@ -80,7 +116,10 @@ def build_timer_html(
     agitation_json = json.dumps(agitation_schedule)
     raw_steps_json = json.dumps(raw_steps or [])
     safelight_css = (
-        "body { background: #120000 !important; color: #ff5252 !important; } .btn-primary { background: #b71c1c !important; } .roadmap-node.active { background: #b71c1c !important; }"
+        "body { background: #120000 !important; color: #ff5252 !important; } "
+        ".btn-primary { background: #b71c1c !important; } "
+        ".step-node.active { background: #b71c1c !important; } "
+        ".step-arrow { color: #5d1a1a !important; }"
         if safelight
         else ""
     )
@@ -96,7 +135,7 @@ def build_timer_html(
   {safelight_css}
   .step-header {{ font-size: 24px; font-weight: 700; text-align: center; margin-bottom: 4px; }}
   .step-subtitle {{ font-size: 15px; color: #8a99a8; margin-bottom: 8px; }}
-  .timer-display {{ font-size: 104px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; margin: 6px 0; }}
+  .timer-display {{ font-size: 104px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; margin: 6px 0; cursor: pointer; user-select: none; }}
   .timer-normal {{ color: #00e676; }}
   .timer-warning {{ color: #ffab00; }}
   .timer-danger {{ color: #ff5252; animation: pulse 0.7s infinite; }}
@@ -111,16 +150,18 @@ def build_timer_html(
   .btn-danger {{ background: #dc2626; }}
   .progress-wrap {{ width: 100%; max-width: 540px; height: 14px; background: #1e232d; border-radius: 7px; margin: 16px 0 10px; overflow: hidden; }}
   .progress-bar {{ height: 100%; background: #0284c7; width: 0%; transition: width 0.25s linear; }}
-  .roadmap {{ display: flex; gap: 6px; justify-content: center; width: 100%; max-width: 700px; margin-top: 12px; }}
-  .node {{ padding: 6px 10px; border-radius: 6px; background: #1e232d; font-size: 12px; font-weight: 600; color: #8a99a8; }}
-  .node.active {{ background: #0284c7; color: #fff; }}
-  .node.completed {{ background: #16a34a; color: #fff; }}
+  .roadmap {{ display: flex; gap: 0; justify-content: center; align-items: center; width: 100%; max-width: 800px; margin-top: 12px; flex-wrap: wrap; }}
+  .step-node {{ padding: 6px 10px; border-radius: 6px; background: #1e232d; font-size: 12px; font-weight: 600; color: #8a99a8; text-align: center; white-space: nowrap; }}
+  .step-node.active {{ background: #0284c7; color: #fff; }}
+  .step-node.completed {{ background: #16a34a; color: #fff; }}
+  .step-node.disabled {{ background: #161b22; color: #57606a; opacity: 0.5; text-decoration: line-through; }}
+  .step-arrow {{ color: #57606a; font-size: 16px; margin: 0 6px; }}
 </style>
 </head>
 <body>
   <div class="step-header" id="stepHeader">Ready</div>
   <div class="step-subtitle" id="stepSub">Select settings & start when ready</div>
-  <div class="timer-display timer-normal" id="timer">0:00</div>
+  <div class="timer-display timer-normal" id="timer" onclick="seekTimer(event)">0:00</div>
   <div class="cue" id="cue"></div>
   <div class="prompt" id="prompt"></div>
 
@@ -168,9 +209,15 @@ def build_timer_html(
 
   function renderRoadmap() {{
     const container = document.getElementById("roadmap");
-    container.innerHTML = steps.map((s, i) => {{
-      const cls = i === currentStep && running ? "node active" : i < currentStep ? "node completed" : "node";
-      return `<div class="${{cls}}">${{s.name}}</div>`;
+    const enabledNames = new Set(steps.map(s => s.name));
+    container.innerHTML = rawSteps.map((s, i) => {{
+      const isEnabled = enabledNames.has(s.name);
+      let cls = "step-node";
+      if (!isEnabled) cls += " disabled";
+      else if (i === currentStep && running) cls += " active";
+      else if (i < currentStep) cls += " completed";
+      const arrow = i < rawSteps.length - 1 ? `<span class="step-arrow">→</span>` : "";
+      return `<div class="${{cls}}">${{s.name}}</div>${{arrow}}`;
     }}).join("");
   }}
 
@@ -232,6 +279,16 @@ def build_timer_html(
     startStep();
   }}
 
+  function seekTimer(event) {{
+    if (currentStep >= steps.length) return;
+    const el = document.getElementById("timer");
+    const rect = el.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const total = steps[currentStep].duration_seconds || 0;
+    remaining = total * (1 - pct);
+    updateDisplay();
+  }}
+
   function tick() {{
     if (!running) return;
     remaining -= 0.25;
@@ -239,7 +296,7 @@ def build_timer_html(
       remaining = 0;
       running = false;
       clearInterval(intervalId);
-      beep(880, 0.6);
+      beep(880, 1.2);
       document.getElementById("pauseBtn").style.display = "none";
       document.getElementById("nextBtn").style.display = "inline-block";
       document.getElementById("prompt").textContent = steps[currentStep].name + " finished! Pour out & advance.";
@@ -260,12 +317,12 @@ def build_timer_html(
       }} else {{
         const cycle = (elapsed - cont) % agitation.interval_seconds;
         const untilNext = agitation.interval_seconds - cycle;
-        if (untilNext <= 5.25 && untilNext > 4.75) {{
-          cue.textContent = "Agitate in 5s...";
-          beep(880, 0.08);
-        }} else if (untilNext <= 0.5 || cycle < 0.5) {{
+        if (untilNext <= 10 && untilNext > 0.5) {{
+          cue.textContent = `Agitate in ${{Math.ceil(untilNext)}}s...`;
+          if (untilNext <= 3.25 && untilNext > 2.75) beep(880, 0.3);
+        }} else if (untilNext <= 0.5 || cycle < 8) {{
           cue.textContent = "⚡ AGITATE NOW (4 Inversions)";
-          beep(1050, 0.25, "square");
+          if (cycle < 0.5) beep(1050, 0.6, "square");
         }} else {{
           cue.textContent = "";
         }}
@@ -287,38 +344,43 @@ def build_timer_html(
 
 
 # --- Top App Navigation & Controls ---
-st.title("🎞️ CineStill C-41 Development Deck")
+st.title("CineStill C-41 development deck", text_alignment="center")
 
-top_col1, top_col2, top_col3 = st.columns([1.5, 1.5, 1])
-active_batches = get_active_batches()
-batch_map = {f"{b['name']} ({b['volume_ml']}ml)": b for b in active_batches}
+with st.container(horizontal=True, horizontal_alignment="distribute"):
+    active_batches = get_active_batches()
+    batch_map = {f"{b['name']} ({b['volume_ml']}ml)": b for b in active_batches}
 
-with top_col1:
     batch_name_selected = st.selectbox(
-        "Active Batch",
-        options=list(batch_map.keys()) if batch_map else ["No Active Batch"],
+        "Active batch",
+        options=list(batch_map.keys()) if batch_map else ["No active batch"],
         key="active_batch_select",
     )
     current_batch = (
         batch_map.get(batch_name_selected) if batch_map else None
     )
 
-with top_col2:
     temp_f = st.select_slider(
-        "Bath Temp (°F)",
+        "Bath temp (°F)",
         options=C41["temperatures_f"],
         value=102,
         key="bath_temp_slider",
         format_func=lambda x: f"{x}°F ({dict(zip(C41['temperatures_f'], C41['temperatures_c'])).get(x)}°C)",
     )
 
-with top_col3:
     adj_choice = st.selectbox(
-        "Push / Pull",
+        "Push / pull",
         ["Normal", "Push +1", "Push +2", "Push +3", "Pull -1"],
         index=0,
         key="push_pull_select",
     )
+
+    st.toggle("Safelight view", key="safelight")
+
+pre_soak_enabled = st.toggle("Pre-soak", value=True, key="pre_soak_toggle")
+if pre_soak_enabled:
+    st.session_state.enabled_steps.add("Pre-Soak (Optional)")
+else:
+    st.session_state.enabled_steps.discard("Pre-Soak (Optional)")
 
 # --- Calculation & Quick Summary Card ---
 adj_key = (
@@ -345,26 +407,26 @@ st.divider()
 # Direct Verdict Card
 c1, c2, c3, c4 = st.columns(4)
 c1.metric(
-    "Target Developer Time",
+    "Target developer time",
     calc["formatted"],
     delta=(
         f"+{calc['extra_seconds']}s reuse adjustment"
         if calc["extra_seconds"] > 0
-        else "Fresh Chemistry"
+        else "Fresh chemistry"
     ),
 )
-c2.metric("Bath Temperature", f"{temp_f}°F")
+c2.metric("Bath temperature", f"{temp_f}°F")
 c3.metric(
-    "Logged Exhaustion",
-    f"{roll_equivs:.1f} Rolls",
-    delta=f"{current_batch['name']}" if current_batch else "No Batch",
+    "Logged exhaustion",
+    f"{roll_equivs:.1f} rolls",
+    delta=f"{current_batch['name']}" if current_batch else "No batch",
 )
-c4.metric("Reuse Rate", f"+{calc['rate_pct']}% / roll", help="Based on batch volume")
+c4.metric("Reuse rate", f"+{calc['rate_pct']}% / roll", help="Based on batch volume")
 
 # Push Warning on Reused Dev
 if adj_choice.startswith("Push") and roll_equivs > 0:
     st.warning(
-        "⚠️ **Push Warning:** CineStill does not recommend reusing weakened developer for push processing."
+        ":material/warning: **Push warning:** CineStill does not recommend reusing weakened developer for push processing."
     )
 
 # --- Darkroom Timer ---
@@ -414,54 +476,43 @@ html_code = build_timer_html(
     safelight=st.session_state.safelight,
     raw_steps=raw_steps,
 )
-st.iframe(f"data:text/html;charset=utf-8,{urllib.parse.quote(html_code)}", height=470)
+st.iframe(f"data:text/html;charset=utf-8,{urllib.parse.quote(html_code)}", height=470, width="stretch")
 
 # --- Quick Action Bench Bar ---
-st.divider()
-bar1, bar2, bar3, bar4 = st.columns([1.5, 1.5, 1, 1])
-
-with bar1:
+with st.container(horizontal=True):
     log_format = st.selectbox(
-        "Log Processed Film",
+        "Log processed film",
         list(ROLL_EQUIVALENTS.keys()),
         index=3,
         label_visibility="collapsed",
     )
-with bar2:
-    if (
-        st.button("✅ Log Roll to Active Batch", type="primary", use_container_width=True)
-        and current_batch
-    ):
+    if st.button("Log roll to active batch", type="primary", icon=":material/check:", width="stretch") and current_batch:
         log_roll(current_batch["id"], log_format)
         st.toast(
             f"Logged {log_format} (+{ROLL_EQUIVALENTS[log_format]} roll equivalent) to {current_batch['name']}!"
         )
         st.rerun()
 
-with bar3:
-    st.session_state.safelight = st.toggle(
-        "🔴 Safelight View", value=st.session_state.safelight
-    )
-
-with bar4:
-    with st.popover("⚙️ Batch & Mix Admin"):
-        st.subheader("Create New Batch")
-        nb_name = st.text_input("Name", value="Quart Batch")
-        nb_vol = st.selectbox(
-            "Volume",
-            ["1 Quart (946 ml)", "1 Pint (473 ml)", "1 Gallon (3.78 L)"],
-        )
-        if st.button("Create Batch"):
-            ml = {
-                "1 Pint (473 ml)": 473,
-                "1 Quart (946 ml)": 946,
-                "1 Gallon (3.78 L)": 3780,
-            }[nb_vol]
-            create_batch(nb_name, ml)
-            st.success("Batch created!")
-            st.rerun()
+    with st.popover("Batch & mix admin", icon=":material/settings:"):
+        with st.form("create_batch", border=False):
+            st.subheader("Create new batch")
+            nb_name = st.text_input("Name", value="Quart batch")
+            nb_vol = st.selectbox(
+                "Volume",
+                ["1 Quart (946 ml)", "1 Pint (473 ml)", "1 Gallon (3.78 L)"],
+            )
+            submitted = st.form_submit_button("Create batch", icon=":material/add:")
+            if submitted:
+                ml = {
+                    "1 Pint (473 ml)": 473,
+                    "1 Quart (946 ml)": 946,
+                    "1 Gallon (3.78 L)": 3780,
+                }[nb_vol]
+                create_batch(nb_name, ml)
+                st.success("Batch created!")
+                st.rerun()
 
         st.divider()
-        st.subheader("Mix Ratios (Water Temp: 120°F)")
+        st.subheader("Mix ratios (water temp: 120°F)")
         st.caption("Quart: 20oz water + 8oz Dev A + 2oz Dev B + 2oz Dev C")
         st.caption("Pint: 10oz water + 4oz Dev A + 1oz Dev B + 1oz Dev C")

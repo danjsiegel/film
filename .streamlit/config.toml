@@ -1,0 +1,30 @@
+[theme]
+base = "dark"
+primaryColor = "#b71c1c"
+backgroundColor = "#0d1117"
+secondaryBackgroundColor = "#161b22"
+textColor = "#e6edf3"
+linkColor = "#ff5252"
+codeTextColor = "#e6edf3"
+codeBackgroundColor = "#161b22"
+borderColor = "#30363d"
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "8px"
+buttonRadius = "8px"
+
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+headingFontSizes = ["28px", "22px", "18px", "16px", "14px", "12px"]
+headingFontWeights = [600, 600, 600, 600, 600, 600]
+
+chartCategoricalColors = ["#b71c1c", "#00e676", "#0284c7", "#8250df", "#ffab00", "#57606a", "#f85149"]
+
+[theme.sidebar]
+backgroundColor = "#161b22"
+secondaryBackgroundColor = "#1c2129"
+textColor = "#e6edf3"
+borderColor = "#30363d"
