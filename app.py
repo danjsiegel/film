@@ -1,580 +1,467 @@
+from datetime import datetime
 import json
 import os
 import sqlite3
+import urllib.parse
 import streamlit as st
-import streamlit.components.v1 as components
-from datetime import datetime
+
 from db import (
-    create_tables,
-    create_batch,
-    log_roll,
-    get_batch_status,
-    get_active_batches,
-    get_batch_roll_history,
-    get_all_batches,
     ROLL_EQUIVALENTS,
+    create_batch,
+    create_tables,
+    get_active_batches,
+    get_all_batches,
+    get_batch_roll_history,
+    get_batch_status,
+    log_roll,
 )
 
 DATA_PATH = os.path.join(os.path.dirname(__file__), "data", "cinestill_c41.json")
-DB_PATH = os.path.join(os.path.dirname(__file__), "data", "batches.db")
 
 with open(DATA_PATH, "r") as f:
     C41 = json.load(f)
 
-REUSE_RULES = C41["reuse_rules"]
-REUSE_RATES = {k: v["increase_per_roll"] for k, v in REUSE_RULES.items()}
-
-st.set_page_config(page_title="Film Dev Calculator", layout="wide", page_icon="🎞️")
+st.set_page_config(
+    page_title="Film Dev Deck",
+    layout="wide",
+    page_icon="🎞️",
+    initial_sidebar_state="collapsed",
+)
 
 if "db_initialized" not in st.session_state:
     create_tables()
     st.session_state.db_initialized = True
-
 if "safelight" not in st.session_state:
     st.session_state.safelight = False
-if "wake_lock_active" not in st.session_state:
-    st.session_state.wake_lock_active = False
-
-ADJUSTMENT_MAP = {
-    "Pull -1": "pull_-1",
-    "Normal": "normal",
-    "Push +1": "push_+1",
-    "Push +2": "push_+2",
-    "Push +3": "push_+3",
-}
-ADJUSTMENT_LABELS = list(ADJUSTMENT_MAP.keys())
-
-VOLUME_KEY_MAP = {
-    "1 Pint (473 ml)": "pint",
-    "1 Quart (946 ml)": "quart",
-    "1 Gallon (3.78 L)": "gallon",
-}
-VOLUME_DISPLAY_MAP = {v: k for k, v in VOLUME_KEY_MAP.items()}
-
-MIX_KEY_MAP = {
-    "1 Pint": "1_pint",
-    "1 Quart": "1_quart",
-    "1 Gallon": "1_gallon",
-}
-
-FORMAT_TO_VOLUME_KEY = {
-    "110 (20 exp)": "pint",
-    "126": "pint",
-    "135 (24 exp)": "pint",
-    "135 (36 exp)": "quart",
-    "120": "pint",
-    "220": "quart",
-    "4x5 sheets": "quart",
-    "8x10 sheets": "quart",
-}
+if "enabled_steps" not in st.session_state:
+    st.session_state.enabled_steps = {
+        s["name"]
+        for s in C41["process_steps"]
+        if s["name"] != "Pre-Soak (Optional)"
+    }
 
 
-def calculate_dev_time(base_time_min: float, batch_vol_key: str, roll_equivs: float) -> dict:
-    rate = REUSE_RATES.get(batch_vol_key, REUSE_RATES["quart"])
+def get_volume_key(volume_ml: int) -> str:
+    if volume_ml <= 500:
+        return "pint"
+    elif volume_ml <= 1500:
+        return "quart"
+    return "gallon"
+
+
+def calculate_dev_time(
+    base_time_min: float, volume_ml: int, roll_equivs: float
+) -> dict:
+    vol_key = get_volume_key(volume_ml)
+    rate = C41["reuse_rules"][vol_key]["increase_per_roll"]
     multiplier = 1.0 + (roll_equivs * rate)
     total_minutes = base_time_min * multiplier
     total_seconds = round(total_minutes * 60)
     mins, secs = divmod(total_seconds, 60)
     return {
+        "vol_key": vol_key,
+        "rate_pct": rate * 100,
         "multiplier": multiplier,
         "total_seconds": total_seconds,
         "formatted": f"{mins}:{secs:02d}",
         "decimal_minutes": round(total_minutes, 2),
+        "extra_seconds": total_seconds - round(base_time_min * 60),
     }
 
 
-def get_time_for_adjustment(temp_f: int, adjustment_label: str):
-    key = ADJUSTMENT_MAP[adjustment_label]
-    temp_str = str(temp_f)
-    times = C41["times"].get(key, {})
-    return times.get(temp_str)
-
-
-def get_agitation_schedule(temp_f: int):
-    temp_str = str(temp_f)
-    return C41["agitation_schedule"].get(temp_str, C41["agitation_schedule"]["80"])
-
-
-def build_timer_html(steps, agitation_schedule, pour_lead_in, safelight=False):
+def build_timer_html(
+    steps,
+    agitation_schedule,
+    pour_lead_in,
+    safelight=False,
+    raw_steps=None,
+):
     steps_json = json.dumps(steps)
     agitation_json = json.dumps(agitation_schedule)
-    safelight_css = "filter: invert(1) hue-rotate(180deg);" if safelight else ""
-    html = """<!DOCTYPE html>
+    raw_steps_json = json.dumps(raw_steps or [])
+    safelight_css = (
+        "body { background: #120000 !important; color: #ff5252 !important; } .btn-primary { background: #b71c1c !important; } .roadmap-node.active { background: #b71c1c !important; }"
+        if safelight
+        else ""
+    )
+
+    return f"""<!DOCTYPE html>
 <html>
 <head>
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; overflow: hidden; }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #0f0f0f;
-    color: #e0e0e0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    height: 100vh;
-    padding: 16px;
-    """
-    html += safelight_css
-    html += """
-  }
-  .step-name {
-    font-size: 22px;
-    font-weight: 600;
-    margin-bottom: 8px;
-    text-align: center;
-    min-height: 28px;
-  }
-  .timer-display {
-    font-size: 96px;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    line-height: 1;
-    margin: 8px 0 12px;
-    transition: color 0.3s;
-  }
-  .timer-normal { color: #ffffff; }
-  .timer-warning { color: #ff9800; }
-  .timer-danger { color: #f44336; animation: pulse 0.8s infinite; }
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
-  }
-  .cue {
-    font-size: 20px;
-    color: #b0bec5;
-    margin-bottom: 20px;
-    min-height: 28px;
-    text-align: center;
-  }
-  .controls {
-    display: flex;
-    gap: 16px;
-    width: 100%;
-    max-width: 600px;
-    justify-content: center;
-  }
-  .btn {
-    flex: 1;
-    min-height: 64px;
-    font-size: 22px;
-    font-weight: 600;
-    border: none;
-    border-radius: 12px;
-    background: #1e1e1e;
-    color: #e0e0e0;
-    cursor: pointer;
-    touch-action: manipulation;
-    user-select: none;
-    transition: background 0.2s;
-  }
-  .btn:active { background: #333; }
-  .btn-primary { background: #1976d2; }
-  .btn-primary:active { background: #1565c0; }
-  .btn-danger { background: #d32f2f; }
-  .progress-wrap {
-    width: 100%;
-    max-width: 600px;
-    height: 12px;
-    background: #333;
-    border-radius: 6px;
-    margin-top: 16px;
-    overflow: hidden;
-  }
-  .progress-bar {
-    height: 100%;
-    background: #1976d2;
-    width: 100%;
-    transition: width 0.3s, background 0.3s;
-  }
-  .prompt {
-    font-size: 20px;
-    color: #ffcc80;
-    text-align: center;
-    margin: 12px 0;
-    min-height: 28px;
-  }
-  .step-info {
-    margin-top: 16px;
-    font-size: 16px;
-    color: #90a4ae;
-    text-align: center;
-  }
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{ height: 100%; overflow: hidden; background: #0f1117; color: #f0f2f6; font-family: -apple-system, system-ui, sans-serif; }}
+  body {{ display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 12px; }}
+  {safelight_css}
+  .step-header {{ font-size: 24px; font-weight: 700; text-align: center; margin-bottom: 4px; }}
+  .step-subtitle {{ font-size: 15px; color: #8a99a8; margin-bottom: 8px; }}
+  .timer-display {{ font-size: 104px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; margin: 6px 0; }}
+  .timer-normal {{ color: #00e676; }}
+  .timer-warning {{ color: #ffab00; }}
+  .timer-danger {{ color: #ff5252; animation: pulse 0.7s infinite; }}
+  @keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: 0.35; }} }}
+  .cue {{ font-size: 22px; font-weight: 600; color: #40c4ff; min-height: 32px; text-align: center; margin-bottom: 12px; }}
+  .prompt {{ font-size: 18px; color: #ffd740; min-height: 26px; text-align: center; margin-bottom: 12px; }}
+  .controls {{ display: flex; gap: 14px; width: 100%; max-width: 540px; }}
+  .btn {{ flex: 1; min-height: 68px; font-size: 24px; font-weight: 700; border: none; border-radius: 14px; background: #262c36; color: #fff; cursor: pointer; }}
+  .btn:active {{ transform: scale(0.98); }}
+  .btn-primary {{ background: #0284c7; }}
+  .btn-success {{ background: #16a34a; }}
+  .btn-danger {{ background: #dc2626; }}
+  .progress-wrap {{ width: 100%; max-width: 540px; height: 14px; background: #1e232d; border-radius: 7px; margin: 16px 0 10px; overflow: hidden; }}
+  .progress-bar {{ height: 100%; background: #0284c7; width: 0%; transition: width 0.25s linear; }}
+  .roadmap {{ display: flex; gap: 6px; justify-content: center; width: 100%; max-width: 700px; margin-top: 12px; }}
+  .node {{ padding: 6px 10px; border-radius: 6px; background: #1e232d; font-size: 12px; font-weight: 600; color: #8a99a8; }}
+  .node.active {{ background: #0284c7; color: #fff; }}
+  .node.completed {{ background: #16a34a; color: #fff; }}
 </style>
 </head>
 <body>
-  <div class="step-name" id="stepName"></div>
+  <div class="step-header" id="stepHeader">Ready</div>
+  <div class="step-subtitle" id="stepSub">Select settings & start when ready</div>
   <div class="timer-display timer-normal" id="timer">0:00</div>
   <div class="cue" id="cue"></div>
   <div class="prompt" id="prompt"></div>
+
   <div class="controls">
-    <button class="btn btn-primary" id="startBtn" onclick="startStep()">Start</button>
-    <button class="btn" id="pauseBtn" onclick="pauseTimer()" style="display:none">Pause</button>
-    <button class="btn" id="nextBtn" onclick="nextStep()" style="display:none">Next</button>
+    <button class="btn btn-primary" id="startBtn" onclick="startStep()">Start Step</button>
+    <button class="btn btn-danger" id="pauseBtn" onclick="pauseTimer()" style="display:none">Pause</button>
+    <button class="btn btn-primary" id="resumeBtn" onclick="startStep()" style="display:none">Resume</button>
+    <button class="btn btn-success" id="nextBtn" onclick="nextStep()" style="display:none">Next Bath →</button>
   </div>
-  <div class="progress-wrap" id="progressWrap" style="display:none">
-    <div class="progress-bar" id="progressBar"></div>
-  </div>
-  <div class="step-info" id="stepInfo"></div>
+
+  <div class="progress-wrap" id="progressWrap"><div class="progress-bar" id="progressBar"></div></div>
+  <div class="roadmap" id="roadmap"></div>
 
 <script>
-  const steps = """
-    html += steps_json
-    html += """;
-  const agitation = """
-    html += agitation_json
-    html += """;
-  const pourLeadIn = """
-    html += str(pour_lead_in)
-    html += """;
+  if ('wakeLock' in navigator) {{ navigator.wakeLock.request('screen').catch(() => {{}}); }}
+  const steps = {steps_json};
+  const agitation = {agitation_json};
+  const rawSteps = {raw_steps_json};
+  const pourLeadIn = {pour_lead_in};
+
   let currentStep = 0;
-  let remaining = 0;
+  let remaining = steps.length ? steps[0].duration_seconds : 0;
   let running = false;
-  let paused = false;
   let intervalId = null;
-  let nextAgitationAt = 0;
   let audioCtx = null;
 
-  function ensureAudio() {
+  function ensureAudio() {{
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (audioCtx.state === "suspended") audioCtx.resume();
-  }
+  }}
 
-  function beep(freq, duration, type) {
+  function beep(freq, dur, type="sine") {{
     ensureAudio();
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
-    osc.type = type || "sine";
+    osc.type = type;
     osc.frequency.value = freq;
     gain.gain.value = 0.3;
     osc.connect(gain);
     gain.connect(audioCtx.destination);
     osc.start();
-    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + (duration || 0.15));
-    osc.stop(audioCtx.currentTime + (duration || 0.15));
-  }
+    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+    osc.stop(audioCtx.currentTime + dur);
+  }}
 
-  function doubleBeep() {
-    beep(880, 0.1, "sine");
-    setTimeout(() => beep(880, 0.1, "sine"), 150);
-  }
+  function renderRoadmap() {{
+    const container = document.getElementById("roadmap");
+    container.innerHTML = steps.map((s, i) => {{
+      const cls = i === currentStep && running ? "node active" : i < currentStep ? "node completed" : "node";
+      return `<div class="${{cls}}">${{s.name}}</div>`;
+    }}).join("");
+  }}
 
-  function agitateRing() {
-    beep(1000, 0.3, "square");
-  }
+  function fmt(s) {{
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    return `${{m}}:${{sec < 10 ? '0' : ''}}${{sec}}`;
+  }}
 
-  function stepEndTone() {
-    beep(880, 0.5, "sine");
-  }
-
-  function finalEndTone() {
-    setTimeout(() => beep(880, 0.15, "sine"), 0);
-    setTimeout(() => beep(880, 0.15, "sine"), 200);
-    setTimeout(() => beep(880, 0.4, "sine"), 400);
-  }
-
-  function formatTime(sec) {
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60);
-    return m + ":" + String(s).padStart(2, "0");
-  }
-
-  function updateDisplay() {
+  function updateDisplay() {{
     const el = document.getElementById("timer");
-    el.textContent = formatTime(Math.max(0, remaining));
-    const total = steps[currentStep].duration_seconds || 0;
-    const pct = total > 0 ? (Math.max(0, remaining) / total) * 100 : 0;
-    const bar = document.getElementById("progressBar");
-    const wrap = document.getElementById("progressWrap");
-    if (wrap.style.display !== "none") {
-      bar.style.width = pct + "%";
-      bar.style.background = pct < 15 ? "#f44336" : pct < 30 ? "#ff9800" : "#1976d2";
-    }
+    el.textContent = fmt(Math.max(0, remaining));
+    const total = steps[currentStep]?.duration_seconds || 1;
+    const pct = ((total - remaining) / total) * 100;
+    document.getElementById("progressBar").style.width = pct + "%";
     el.className = "timer-display " + (remaining > 30 ? "timer-normal" : remaining > 10 ? "timer-warning" : "timer-danger");
-  }
+  }}
 
-  function showPrompt(text) {
-    document.getElementById("prompt").textContent = text || "";
-  }
-
-  function setControls(state) {
-    document.getElementById("startBtn").style.display = state === "running" ? "none" : "inline-block";
-    document.getElementById("pauseBtn").style.display = state === "running" ? "inline-block" : "none";
-    document.getElementById("nextBtn").style.display = state === "paused" && currentStep < steps.length - 1 ? "inline-block" : "none";
-  }
-
-  function startStep() {
+  function startStep() {{
     if (currentStep >= steps.length) return;
     ensureAudio();
     running = true;
-    paused = false;
-    remaining = steps[currentStep].duration_seconds || 0;
-    nextAgitationAt = agitation.continuous_seconds || 0;
-    document.getElementById("stepName").textContent = steps[currentStep].name;
-    document.getElementById("stepInfo").textContent = "Step " + (currentStep + 1) + " of " + steps.length + " — " + steps[currentStep].name;
-    document.getElementById("progressWrap").style.display = "block";
-    showPrompt("");
-    setControls("running");
-    updateDisplay();
+    if (remaining <= 0) remaining = steps[currentStep].duration_seconds;
+    document.getElementById("stepHeader").textContent = steps[currentStep].name;
+    document.getElementById("stepSub").textContent = `Step ${{currentStep + 1}} of ${{steps.length}} (${{steps[currentStep].temp}})`;
+    document.getElementById("prompt").textContent = "";
+    document.getElementById("startBtn").style.display = "none";
+    document.getElementById("resumeBtn").style.display = "none";
+    document.getElementById("nextBtn").style.display = "none";
+    document.getElementById("pauseBtn").style.display = "inline-block";
+    renderRoadmap();
     if (intervalId) clearInterval(intervalId);
     intervalId = setInterval(tick, 250);
-    postMessage({ type: "step_started", step: currentStep });
-  }
+  }}
 
-  function pauseTimer() {
+  function pauseTimer() {{
     running = false;
-    paused = true;
     if (intervalId) clearInterval(intervalId);
-    setControls("paused");
-    postMessage({ type: "paused", step: currentStep });
-  }
+    document.getElementById("pauseBtn").style.display = "none";
+    document.getElementById("resumeBtn").style.display = "inline-block";
+    document.getElementById("nextBtn").style.display = "inline-block";
+  }}
 
-  function nextStep() {
+  function nextStep() {{
     if (intervalId) clearInterval(intervalId);
-    currentStep += 1;
-    if (currentStep >= steps.length) {
-      document.getElementById("stepName").textContent = "Complete";
-      document.getElementById("timer").textContent = "0:00";
-      document.getElementById("timer").className = "timer-display timer-normal";
-      showPrompt("All steps complete.");
-      document.getElementById("stepInfo").textContent = "";
-      document.getElementById("progressWrap").style.display = "none";
-      setControls("paused");
-      finalEndTone();
-      postMessage({ type: "complete" });
+    currentStep++;
+    if (currentStep >= steps.length) {{
+      document.getElementById("stepHeader").textContent = "Batch Processing Complete 🎉";
+      document.getElementById("stepSub").textContent = "Hang film to dry (< 140°F)";
+      document.getElementById("timer").textContent = "DONE";
+      document.getElementById("prompt").textContent = "";
+      document.getElementById("cue").textContent = "";
+      document.getElementById("nextBtn").style.display = "none";
+      beep(880, 0.4);
       return;
-    }
+    }}
+    remaining = steps[currentStep].duration_seconds;
+    updateDisplay();
     startStep();
-    postMessage({ type: "step_advanced", step: currentStep });
-  }
+  }}
 
-  function tick() {
+  function tick() {{
     if (!running) return;
     remaining -= 0.25;
-    if (remaining <= 0) {
+    if (remaining <= 0) {{
       remaining = 0;
-      updateDisplay();
-      onStepEnd();
-      return;
-    }
-
-    const inContinuous = remaining > (steps[currentStep].duration_seconds - (agitation.continuous_seconds || 0));
-    if (!inContinuous && agitation.interval_seconds) {
-      const stepDuration = steps[currentStep].duration_seconds;
-      const continuousEnd = stepDuration - agitation.continuous_seconds;
-      const elapsedInInterval = stepDuration - remaining - agitation.continuous_seconds;
-      const nextInterval = agitation.interval_seconds - (elapsedInInterval % agitation.interval_seconds);
-      if (nextInterval <= 5.25 && nextInterval > 4.75) {
-        document.getElementById("cue").textContent = "Agitate in 0:05";
-      }
-      if (Math.abs(nextInterval - agitation.interval_seconds) < 0.5 || Math.abs(nextInterval) < 0.5) {
-        document.getElementById("cue").textContent = "AGITATE NOW";
-        agitateRing();
-      } else {
-        document.getElementById("cue").textContent = "";
-      }
-    } else {
+      running = false;
+      clearInterval(intervalId);
+      beep(880, 0.6);
+      document.getElementById("pauseBtn").style.display = "none";
+      document.getElementById("nextBtn").style.display = "inline-block";
+      document.getElementById("prompt").textContent = steps[currentStep].name + " finished! Pour out & advance.";
       document.getElementById("cue").textContent = "";
-    }
+      updateDisplay();
+      return;
+    }}
 
-    if (remaining <= pourLeadIn && pourLeadIn > 0 && remaining > 0) {
-      document.getElementById("cue").textContent = "Pour lead-in: " + formatTime(remaining);
-    }
+    const total = steps[currentStep].duration_seconds;
+    const elapsed = total - remaining;
+    const hasAgitation = steps[currentStep].has_agitation;
+    const cue = document.getElementById("cue");
+
+    if (hasAgitation && agitation.interval_seconds) {{
+      const cont = agitation.continuous_seconds || 0;
+      if (elapsed < cont) {{
+        cue.textContent = `Continuous Agitation (${{Math.ceil(cont - elapsed)}}s)`;
+      }} else {{
+        const cycle = (elapsed - cont) % agitation.interval_seconds;
+        const untilNext = agitation.interval_seconds - cycle;
+        if (untilNext <= 5.25 && untilNext > 4.75) {{
+          cue.textContent = "Agitate in 5s...";
+          beep(880, 0.08);
+        }} else if (untilNext <= 0.5 || cycle < 0.5) {{
+          cue.textContent = "⚡ AGITATE NOW (4 Inversions)";
+          beep(1050, 0.25, "square");
+        }} else {{
+          cue.textContent = "";
+        }}
+      }}
+    }}
+
+    if (pourLeadIn > 0 && remaining <= pourLeadIn && remaining > 0) {{
+      cue.textContent = `⚠️ Prepare to dump in ${{Math.ceil(remaining)}}s`;
+    }}
 
     updateDisplay();
-  }
+  }}
 
-  function onStepEnd() {
-    running = false;
-    if (intervalId) clearInterval(intervalId);
-    stepEndTone();
-    setControls("paused");
-    if (currentStep < steps.length - 1) {
-      const next = steps[currentStep + 1];
-      showPrompt(steps[currentStep].name + " done — pour out, add " + next.name + ", press Start when ready.");
-      document.getElementById("nextBtn").style.display = "inline-block";
-    } else {
-      showPrompt("All steps complete.");
-      document.getElementById("nextBtn").style.display = "none";
-    }
-    document.getElementById("cue").textContent = "";
-    postMessage({ type: "step_ended", step: currentStep });
-  }
-
-  window.startStep = startStep;
-  window.pauseTimer = pauseTimer;
-  window.nextStep = nextStep;
+  updateDisplay();
+  renderRoadmap();
 </script>
 </body>
 </html>"""
-    return html
 
 
-def render_timer_mode(temp_f, adjustment_label, no_bath, batch, pour_lead_in):
-    dev_temp_f = temp_f + (2 if no_bath else 0)
-    base_time = get_time_for_adjustment(temp_f, adjustment_label)
-    if base_time is None:
-        st.warning(f"This adjustment is not available at {temp_f}°F.")
-        return
+# --- Top App Navigation & Controls ---
+st.title("🎞️ CineStill C-41 Development Deck")
 
-    batch_status = get_batch_status(batch["id"]) if batch else None
-    roll_equivs = batch_status["roll_equivalents"] if batch_status else 0.0
-    vol_key = FORMAT_TO_VOLUME_KEY.get(batch_status.get("name") if batch_status else "", "quart") if batch else "quart"
+top_col1, top_col2, top_col3 = st.columns([1.5, 1.5, 1])
+active_batches = get_active_batches()
+batch_map = {f"{b['name']} ({b['volume_ml']}ml)": b for b in active_batches}
 
-    dev_calc = calculate_dev_time(base_time, vol_key, roll_equivs)
-    dev_total_seconds = dev_calc["total_seconds"]
-
-    is_push = adjustment_label.startswith("Push +")
-    if is_push and roll_equivs > 0:
-        st.warning("Cinestill does not recommend weakened developer for push processing. Consider using a fresh batch.")
-
-    agitation = get_agitation_schedule(dev_temp_f)
-    steps = [
-        {"name": "Pre-Soak (Optional)", "duration_seconds": 60},
-        {"name": "Developer", "duration_seconds": dev_total_seconds},
-        {"name": "Bleach & Fix (Blix)", "duration_seconds": 8 * 60},
-        {"name": "Wash", "duration_seconds": 3 * 60},
-        {"name": "Stabilizer / Final Rinse", "duration_seconds": 45},
-        {"name": "Dry", "duration_seconds": 0},
-    ]
-    html = build_timer_html(steps, agitation, pour_lead_in, safelight=st.session_state.safelight)
-    components.html(html, height=520, scrolling=False)
-
-    st.caption(f"Developer base: {base_time} min → adjusted: {dev_calc['formatted']} (×{dev_calc['multiplier']}) at {dev_temp_f}°F")
-
-
-def render_mix_helper():
-    st.header("Mix Helper")
-    volume = st.selectbox("Target Volume", list(MIX_KEY_MAP.keys()))
-    key = MIX_KEY_MAP[volume]
-    ratios = C41["mix_ratios"][key]
-    st.subheader("Mixing Ratios")
-    rows = []
-    for chem, amt in ratios.items():
-        label = chem.replace("_", " ").title()
-        rows.append({"Component": label, "Amount": amt})
-    st.table(rows)
-    st.markdown(
-        """
-        **Instructions**
-        - Use distilled or deionized water at 70–80°F (21–27°C).
-        - Add water first, then Developer A, B, C. Stir gently.
-        - Add Blix A, B, C. Stir gently.
-        - Add Stabilizer last. Stir gently.
-        - Store in a cool, dark place.
-        """
+with top_col1:
+    batch_name_selected = st.selectbox(
+        "Active Batch",
+        options=list(batch_map.keys()) if batch_map else ["No Active Batch"],
+        key="active_batch_select",
+    )
+    current_batch = (
+        batch_map.get(batch_name_selected) if batch_map else None
     )
 
+with top_col2:
+    temp_f = st.select_slider(
+        "Bath Temp (°F)",
+        options=C41["temperatures_f"],
+        value=102,
+        key="bath_temp_slider",
+        format_func=lambda x: f"{x}°F ({dict(zip(C41['temperatures_f'], C41['temperatures_c'])).get(x)}°C)",
+    )
 
-def render_batch_tracker():
-    st.header("Batch Tracker")
-    batches = get_all_batches()
-    tab1, tab2 = st.tabs(["Active Batches", "All Batches"])
-    with tab1:
-        active = [b for b in batches if b["is_active"]]
-        if not active:
-            st.info("No active batches. Create one below.")
-        for b in active:
-            cap_key = None
-            cap_map = C41["capacities"]
-            for k in cap_map:
-                if b["volume_ml"] in [960, 473, 237]:
-                    cap_key = k
-                    break
-            cap_val = cap_map.get(cap_key, {}).get("135 (36 exp)", 8) if cap_key else 8
-            used = b["roll_equivalents"]
-            pct = min(100.0, (used / cap_val) * 100.0) if cap_val else 0.0
-            with st.expander(f"{b['name']} — {used:.2f} rolls used ({pct:.0f}%)"):
-                st.progress(pct / 100.0)
-                if pct >= 100:
-                    st.error("Batch capacity exceeded. Consider replacing.")
-                elif pct >= 80:
-                    st.warning("Batch nearing capacity.")
-                history = get_batch_roll_history(b["id"])
-                if history:
-                    st.write("History:")
-                    for r in history:
-                        st.write(f"- {r['film_format']} ({r['roll_equivalents']} equiv) @ {r['processed_at']}")
-    with tab2:
-        for b in batches:
-            status = "Active" if b["is_active"] else "Inactive"
-            st.write(f"{b['name']} — {b['roll_equivalents']:.2f} rolls — {status}")
+with top_col3:
+    adj_choice = st.selectbox(
+        "Push / Pull",
+        ["Normal", "Push +1", "Push +2", "Push +3", "Pull -1"],
+        index=0,
+        key="push_pull_select",
+    )
 
-    st.divider()
-    st.subheader("Log Roll")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        batch_name = st.selectbox("Batch", [f"{b['name']} (#{b['id']})" for b in active]) if active else None
-    with col2:
-        film_format = st.selectbox("Film Format", list(ROLL_EQUIVALENTS.keys()))
-    with col3:
-        if st.button("Log Roll", type="primary", use_container_width=True) and batch_name:
-            batch_id = int(batch_name.split("#")[1].split(")")[0])
-            log_roll(batch_id, film_format)
-            st.success("Roll logged.")
-            st.rerun()
+# --- Calculation & Quick Summary Card ---
+adj_key = (
+    adj_choice.lower().replace(" ", "_")
+    if adj_choice != "Normal"
+    else "normal"
+)
+base_time = C41["times"][adj_key].get(str(temp_f))
 
-    st.divider()
-    st.subheader("New Batch")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        name = st.text_input("Batch Name")
-    with col2:
-        volume = st.selectbox("Volume", ["1 Pint (473 ml)", "1 Quart (946 ml)", "1 Gallon (3.78 L)"])
-    with col3:
-        if st.button("Create Batch", type="primary", use_container_width=True) and name:
-            vol_ml = {"1 Pint (473 ml)": 473, "1 Quart (946 ml)": 946, "1 Gallon (3.78 L)": 3780}[volume]
-            create_batch(name, vol_ml)
-            st.success("Batch created.")
-            st.rerun()
+if base_time is None:
+    st.error(
+        f"❌ **{adj_choice}** is not supported or recommended at **{temp_f}°F** in the CineStill charts."
+    )
+    st.stop()
 
+roll_equivs = (
+    current_batch["roll_equivalents"] if current_batch else 0.0
+)
+vol_ml = current_batch["volume_ml"] if current_batch else 946
+calc = calculate_dev_time(base_time, vol_ml, roll_equivs)
 
-def main():
-    with st.sidebar:
-        st.header("Process Settings")
-        temp_f = st.selectbox("Temperature (°F)", C41["temperatures_f"], index=2)
-        adjustment_label = st.selectbox("Push / Pull", ADJUSTMENT_LABELS, index=1)
-        no_bath = st.toggle("No-Bath (+2°F)", value=False)
-        pour_lead_in = st.slider("Pour Lead-In (s)", 0, 30, 15)
-        st.divider()
-        st.header("Batch Selection")
-        batches = get_active_batches()
-        batch_options = {f"{b['name']} — {b['volume_ml']}ml": b for b in batches}
-        if batch_options:
-            selected = st.selectbox("Active Batch", list(batch_options.keys()))
-            batch = batch_options[selected]
-        else:
-            st.info("No active batches.")
-            batch = None
-        st.divider()
-        st.header("Navigation")
-        page = st.radio("Go to", ["Timer", "Mix Helper", "Batch Tracker"], label_visibility="collapsed")
-        st.divider()
-        st.header("Display")
-        safelight = st.toggle("Darkroom Safelight", value=st.session_state.safelight)
-        st.session_state.safelight = safelight
-        if st.button("Toggle Wake Lock"):
-            st.session_state.wake_lock_active = not st.session_state.wake_lock_active
+st.divider()
 
-    if st.session_state.wake_lock_active:
-        components.html(
-            """<script>
-            if ('wakeLock' in navigator) {{
-                navigator.wakeLock.request('screen').catch(() => {{}});
-            }}
-            </script>""",
-            height=0,
+# Direct Verdict Card
+c1, c2, c3, c4 = st.columns(4)
+c1.metric(
+    "Target Developer Time",
+    calc["formatted"],
+    delta=(
+        f"+{calc['extra_seconds']}s reuse adjustment"
+        if calc["extra_seconds"] > 0
+        else "Fresh Chemistry"
+    ),
+)
+c2.metric("Bath Temperature", f"{temp_f}°F")
+c3.metric(
+    "Logged Exhaustion",
+    f"{roll_equivs:.1f} Rolls",
+    delta=f"{current_batch['name']}" if current_batch else "No Batch",
+)
+c4.metric("Reuse Rate", f"+{calc['rate_pct']}% / roll", help="Based on batch volume")
+
+# Push Warning on Reused Dev
+if adj_choice.startswith("Push") and roll_equivs > 0:
+    st.warning(
+        "⚠️ **Push Warning:** CineStill does not recommend reusing weakened developer for push processing."
+    )
+
+# --- Darkroom Timer ---
+raw_steps = [
+    {
+        "name": "Pre-Soak (Optional)",
+        "duration_seconds": 60,
+        "temp": f"{temp_f}°F",
+        "has_agitation": False,
+    },
+    {
+        "name": "Developer",
+        "duration_seconds": calc["total_seconds"],
+        "temp": f"{temp_f}°F",
+        "has_agitation": True,
+    },
+    {
+        "name": "Bleach & Fix (Blix)",
+        "duration_seconds": 8 * 60,
+        "temp": "75°F–105°F",
+        "has_agitation": True,
+    },
+    {
+        "name": "Wash",
+        "duration_seconds": 3 * 60,
+        "temp": "75°F–105°F",
+        "has_agitation": False,
+    },
+    {
+        "name": "Stabilizer",
+        "duration_seconds": 45,
+        "temp": "Room Temp",
+        "has_agitation": False,
+    },
+]
+enabled_steps = [
+    s for s in raw_steps if s["name"] in st.session_state.enabled_steps
+]
+agitation_sched = C41["agitation_schedule"].get(
+    str(temp_f), C41["agitation_schedule"]["80"]
+)
+
+html_code = build_timer_html(
+    enabled_steps,
+    agitation_sched,
+    pour_lead_in=10,
+    safelight=st.session_state.safelight,
+    raw_steps=raw_steps,
+)
+st.iframe(f"data:text/html;charset=utf-8,{urllib.parse.quote(html_code)}", height=470)
+
+# --- Quick Action Bench Bar ---
+st.divider()
+bar1, bar2, bar3, bar4 = st.columns([1.5, 1.5, 1, 1])
+
+with bar1:
+    log_format = st.selectbox(
+        "Log Processed Film",
+        list(ROLL_EQUIVALENTS.keys()),
+        index=3,
+        label_visibility="collapsed",
+    )
+with bar2:
+    if (
+        st.button("✅ Log Roll to Active Batch", type="primary", use_container_width=True)
+        and current_batch
+    ):
+        log_roll(current_batch["id"], log_format)
+        st.toast(
+            f"Logged {log_format} (+{ROLL_EQUIVALENTS[log_format]} roll equivalent) to {current_batch['name']}!"
         )
+        st.rerun()
 
-    if page == "Timer":
-        render_timer_mode(temp_f, adjustment_label, no_bath, batch, pour_lead_in)
-    elif page == "Mix Helper":
-        render_mix_helper()
-    elif page == "Batch Tracker":
-        render_batch_tracker()
+with bar3:
+    st.session_state.safelight = st.toggle(
+        "🔴 Safelight View", value=st.session_state.safelight
+    )
 
+with bar4:
+    with st.popover("⚙️ Batch & Mix Admin"):
+        st.subheader("Create New Batch")
+        nb_name = st.text_input("Name", value="Quart Batch")
+        nb_vol = st.selectbox(
+            "Volume",
+            ["1 Quart (946 ml)", "1 Pint (473 ml)", "1 Gallon (3.78 L)"],
+        )
+        if st.button("Create Batch"):
+            ml = {
+                "1 Pint (473 ml)": 473,
+                "1 Quart (946 ml)": 946,
+                "1 Gallon (3.78 L)": 3780,
+            }[nb_vol]
+            create_batch(nb_name, ml)
+            st.success("Batch created!")
+            st.rerun()
 
-if __name__ == "__main__":
-    main()
+        st.divider()
+        st.subheader("Mix Ratios (Water Temp: 120°F)")
+        st.caption("Quart: 20oz water + 8oz Dev A + 2oz Dev B + 2oz Dev C")
+        st.caption("Pint: 10oz water + 4oz Dev A + 1oz Dev B + 1oz Dev C")

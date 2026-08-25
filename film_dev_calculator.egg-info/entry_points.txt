@@ -1,2 +1,2 @@
 [console_scripts]
-film = app:main
+film = film_app:main

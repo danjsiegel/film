@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.scripts]
-film = "app:main"
+film = "film_app:main"
 
 [tool.setuptools]
-py-modules = ["app", "db"]
+py-modules = ["app", "db", "film_app"]
