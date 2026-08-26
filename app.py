@@ -7,7 +7,7 @@ import streamlit as st
 
 @st.cache_data
 def load_sound_data_uris():
-    names = ("alert", "end_of_section", "all_done", "do_it")
+    names = ("alert", "end_of_section", "all_done", "do_it", "empty")
     base = os.path.dirname(__file__)
     out = {}
     for n in names:
@@ -31,7 +31,50 @@ def load_chemistry_profiles() -> dict:
     return profiles
 
 
+import streamlit.components.v1 as components
+
 CHEMISTRY_PROFILES = load_chemistry_profiles()
+
+st.markdown(
+    """
+    <style>
+    body.safelight-theme [data-testid="stAppViewContainer"] { background: #120000 !important; }
+    body.safelight-theme [data-testid="stHeader"] { background: #1f0000 !important; }
+    body.safelight-theme .stMetric { background: #220000 !important; border: 1px solid #5c0000 !important; }
+    body.safelight-theme .stMetric label { color: #ff8a80 !important; }
+    body.safelight-theme .stMetric [data-testid="stMetricValue"] { color: #ff5252 !important; }
+    body.safelight-theme .stMetric [data-testid="stMetricDelta"] { color: #ff8a80 !important; }
+    body.safelight-theme h1, body.safelight-theme h2, body.safelight-theme h3, body.safelight-theme p, body.safelight-theme span, body.safelight-theme label { color: #ff5252 !important; }
+    body.safelight-theme div[data-testid="stWidgetLabel"] p { color: #ff5252 !important; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+components.html(
+    """
+    <script>
+    const parentWindow = window.parent;
+    if (!parentWindow.safelightBridgeAttached) {
+        parentWindow.addEventListener('message', function(e) {
+            if (e.data && e.data.type === 'TOGGLE_SAFELIGHT') {
+                if (e.data.isDark) {
+                    parentWindow.document.body.classList.add('safelight-theme');
+                } else {
+                    parentWindow.document.body.classList.remove('safelight-theme');
+                }
+                
+                parentWindow.document.querySelectorAll('iframe').forEach(f => {
+                    f.contentWindow.postMessage({ type: 'SYNC_SAFELIGHT', isDark: e.data.isDark }, '*');
+                });
+            }
+        });
+        parentWindow.safelightBridgeAttached = true;
+    }
+    </script>
+    """,
+    height=0, width=0
+)
 
 st.set_page_config(
     page_title="Film Dev Timer",
@@ -40,30 +83,13 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-st.session_state.setdefault("safelight", False)
+st.session_state.setdefault("setup_locked", False)
 st.session_state.setdefault("pre_soak", True)
 st.session_state.setdefault("stabilizer", True)
 st.session_state.setdefault(
     "chem_kit",
     list(CHEMISTRY_PROFILES.keys())[0] if CHEMISTRY_PROFILES else None,
 )
-
-if st.session_state.safelight:
-    st.markdown(
-        """
-        <style>
-        [data-testid="stAppViewContainer"] { background: #120000 !important; }
-        [data-testid="stHeader"] { background: #1f0000 !important; }
-        .stMetric { background: #220000 !important; border: 1px solid #5c0000 !important; }
-        .stMetric label { color: #ff8a80 !important; }
-        .stMetric [data-testid="stMetricValue"] { color: #ff5252 !important; }
-        .stMetric [data-testid="stMetricDelta"] { color: #ff8a80 !important; }
-        h1, h2, h3, p, span, label { color: #ff5252 !important; }
-        button { background: #3d0000 !important; color: #ff8a80 !important; border-color: #5c0000 !important; }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
 
 VOLUME_OPTIONS = {
     "Pint [473ml]": "pint",
@@ -104,7 +130,6 @@ def build_timer_html(
     steps,
     agitation_schedule,
     pour_lead_in,
-    safelight=False,
     raw_steps=None,
     sounds=None,
 ):
@@ -112,14 +137,6 @@ def build_timer_html(
     agitation_json = json.dumps(agitation_schedule)
     raw_steps_json = json.dumps(raw_steps or [])
     sounds_json = json.dumps(sounds or {})
-    safelight_css = (
-        "body { background: #120000 !important; color: #ff5252 !important; } "
-        ".btn-primary { background: #b71c1c !important; } "
-        ".step-node.active { background: #b71c1c !important; } "
-        ".step-arrow { color: #5d1a1a !important; }"
-        if safelight
-        else ""
-    )
 
     return f"""<!DOCTYPE html>
 <html>
@@ -128,8 +145,11 @@ def build_timer_html(
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{ height: 100%; overflow: hidden; background: #0b0f19; color: #f8fafc; font-family: -apple-system, system-ui, sans-serif; }}
-  body {{ display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 12px; }}
-  {safelight_css}
+  body {{ display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 12px; position: relative; }}
+  body.safelight {{ background: #120000 !important; color: #ff5252 !important; }}
+  body.safelight .btn-primary {{ background: #b71c1c !important; }}
+  body.safelight .step-node.active {{ background: #b71c1c !important; }}
+  body.safelight .step-arrow {{ color: #5d1a1a !important; }}
   .step-header {{ font-size: 30px; font-weight: 700; text-align: center; margin-bottom: 2px; }}
   .step-subtitle {{ font-size: 14px; color: #94a3b8; margin-bottom: 6px; }}
   .timer-display {{ font-size: 110px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; margin: 4px 0; cursor: pointer; user-select: none; }}
@@ -148,10 +168,10 @@ def build_timer_html(
   .progress-wrap {{ width: 100%; max-width: 500px; height: 16px; background: #1e293b; border-radius: 6px; margin: 14px 0 8px; overflow: hidden; cursor: pointer; }}
   .progress-bar {{ height: 100%; background: #0284c7; width: 0%; transition: width 0.25s linear; }}
   .roadmap {{ display: flex; gap: 4px; justify-content: center; align-items: center; width: 100%; max-width: 750px; margin-top: 10px; flex-wrap: wrap; }}
-  .step-node {{ padding: 5px 8px; border-radius: 6px; background: #1e293b; font-size: 11px; font-weight: 600; color: #64748b; text-align: center; white-space: nowrap; }}
+  .step-node {{ padding: 5px 8px; border-radius: 6px; background: #1e293b; font-size: 11px; font-weight: 600; color: #64748b; text-align: center; white-space: nowrap; cursor: pointer; user-select: none; }}
   .step-node.active {{ background: #0284c7; color: #fff; }}
   .step-node.completed {{ background: #16a34a; color: #fff; }}
-  .step-node.disabled {{ background: #161b22; color: #57606a; opacity: 0.4; text-decoration: line-through; }}
+  .step-node.disabled {{ background: #161b22; color: #57606a; opacity: 0.4; text-decoration: line-through; cursor: not-allowed; }}
   .step-arrow {{ color: #57606a; font-size: 14px; margin: 0 4px; }}
 </style>
 </head>
@@ -178,49 +198,76 @@ def build_timer_html(
   const agitation = {agitation_json};
   const rawSteps = {raw_steps_json};
   const pourLeadIn = {pour_lead_in};
+  const SOUNDS = {sounds_json};
 
   let currentStep = 0;
   let remaining = steps.length ? steps[0].duration_seconds : 0;
   let running = false;
   let intervalId = null;
-  let audioCtx = null;
+  let agitateFired = false;
+  let agitateHoldUntil = null;
+  let pourLeadFired = false;
+  const _audioCache = {{}};
 
-  function ensureAudio() {{
-    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === "suspended") audioCtx.resume();
+  window.addEventListener('message', (e) => {{
+    if (e.data && e.data.type === 'SYNC_SAFELIGHT') {{
+      if (e.data.isDark) document.body.classList.add('safelight');
+      else document.body.classList.remove('safelight');
+    }}
+  }});
+
+  function saveState() {{
+    try {{
+      localStorage.setItem("timerState", JSON.stringify({{
+        currentStep,
+        remaining,
+        running,
+        agitateFired,
+        agitateHoldUntil,
+      }}));
+    }} catch {{}}
   }}
 
-  function playToneAt(freq, delay, dur, type="sine", gainVal=0.12) {{
-    ensureAudio();
-    const t0 = audioCtx.currentTime + delay;
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.type = type;
-    osc.frequency.value = freq;
-    gain.gain.value = gainVal;
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-    osc.start(t0);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.stop(t0 + dur);
+  function loadState() {{
+    try {{
+      const raw = localStorage.getItem("timerState");
+      if (!raw) return false;
+      const state = JSON.parse(raw);
+      currentStep = state.currentStep || 0;
+      remaining = state.remaining || 0;
+      running = state.running || false;
+      agitateFired = state.agitateFired || false;
+      agitateHoldUntil = state.agitateHoldUntil || null;
+      return true;
+    }} catch {{}}
+    return false;
   }}
 
-  function stepCompleteChime() {{
-    playToneAt(659, 0, 0.18, "sine", 0.12);
-    playToneAt(784, 0.16, 0.18, "sine", 0.12);
+  function getAudio(name) {{
+    if (!SOUNDS[name]) return null;
+    return _audioCache[name] || (_audioCache[name] = new Audio(SOUNDS[name]));
   }}
 
-  function agitateHintBeep() {{
-    playToneAt(880, 0, 0.15, "sine", 0.10);
+  function playSound(name) {{
+    const a = getAudio(name);
+    if (!a) return;
+    a.currentTime = 0;
+    a.play().catch(() => {{}});
   }}
 
-  function agitateNowBeep() {{
-    playToneAt(1050, 0, 0.2, "square", 0.15);
+  function unlockAudio() {{
+    Object.keys(SOUNDS).forEach(name => {{
+      const a = getAudio(name);
+      if (!a) return;
+      a.volume = 0;
+      a.play().then(() => {{ a.pause(); a.volume = 1; }}).catch(() => {{}});
+    }});
   }}
 
-  function pourLeadBeep() {{
-    playToneAt(440, 0, 0.2, "sine", 0.10);
-  }}
+  function stepCompleteChime() {{ playSound("all_done"); }}
+  function agitateHintBeep() {{ playSound("alert"); }}
+  function agitateNowBeep() {{ playSound("do_it"); }}
+  function pourLeadBeep() {{ playSound("empty"); }}
 
   function renderRoadmap() {{
     const container = document.getElementById("roadmap");
@@ -229,11 +276,36 @@ def build_timer_html(
       const isEnabled = enabledNames.has(s.name);
       let cls = "step-node";
       if (!isEnabled) cls += " disabled";
-      else if (i === currentStep && running) cls += " active";
+      else if (rawSteps[i].name === steps[currentStep]?.name) cls += " active";
       else if (i < currentStep) cls += " completed";
       const arrow = i < rawSteps.length - 1 ? `<span class="step-arrow">→</span>` : "";
-      return `<div class="${{cls}}">${{s.name}}</div>${{arrow}}`;
+      const click = isEnabled ? `onclick="jumpToStep(${{i}})"` : "";
+      return `<div class="${{cls}}" ${{click}}>${{s.name}}</div>${{arrow}}`;
     }}).join("");
+  }}
+
+  function jumpToStep(rawIndex) {{
+    const stepName = rawSteps[rawIndex].name;
+    const enabledIndex = steps.findIndex(s => s.name === stepName);
+    if (enabledIndex === -1) return;
+    
+    if (intervalId) clearInterval(intervalId);
+    running = false;
+    currentStep = enabledIndex;
+    remaining = steps[enabledIndex].duration_seconds;
+    updateDisplay();
+    renderRoadmap();
+    
+    document.getElementById("pauseBtn").style.display = "none";
+    document.getElementById("resumeBtn").style.display = "none";
+    document.getElementById("nextBtn").style.display = "none";
+    document.getElementById("startBtn").style.display = "inline-block";
+    
+    document.getElementById("stepHeader").textContent = steps[enabledIndex].name;
+    document.getElementById("stepSub").textContent = `Step ${{enabledIndex + 1}} of ${{steps.length}} (${{steps[enabledIndex].temp}})`;
+    document.getElementById("cue").textContent = "";
+    document.getElementById("prompt").textContent = "";
+    saveState();
   }}
 
   function fmt(s) {{
@@ -253,24 +325,29 @@ def build_timer_html(
 
   function startStep() {{
     if (currentStep >= steps.length) return;
-    ensureAudio();
+    unlockAudio();
     running = true;
     if (remaining <= 0) remaining = steps[currentStep].duration_seconds;
     document.getElementById("stepHeader").textContent = steps[currentStep].name;
     document.getElementById("stepSub").textContent = `Step ${{currentStep + 1}} of ${{steps.length}} (${{steps[currentStep].temp}})`;
     document.getElementById("cue").textContent = "";
     document.getElementById("prompt").textContent = "";
+    agitateFired = false;
+    agitateHoldUntil = null;
+    pourLeadFired = false;
     document.getElementById("startBtn").style.display = "none";
     document.getElementById("resumeBtn").style.display = "none";
     document.getElementById("nextBtn").style.display = "none";
     document.getElementById("pauseBtn").style.display = "inline-block";
     renderRoadmap();
+    saveState();
     if (intervalId) clearInterval(intervalId);
     intervalId = setInterval(tick, 250);
   }}
 
   function pauseTimer() {{
     running = false;
+    saveState();
     if (intervalId) clearInterval(intervalId);
     document.getElementById("pauseBtn").style.display = "none";
     document.getElementById("resumeBtn").style.display = "inline-block";
@@ -280,6 +357,7 @@ def build_timer_html(
   function nextStep() {{
     if (intervalId) clearInterval(intervalId);
     currentStep++;
+    saveState();
     if (currentStep >= steps.length) {{
       document.getElementById("stepHeader").textContent = "Processing Complete";
       document.getElementById("stepSub").textContent = "Hang film to dry (< 140°F)";
@@ -303,6 +381,7 @@ def build_timer_html(
     const pct = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
     const total = steps[currentStep].duration_seconds || 0;
     remaining = total * (1 - pct);
+    saveState();
     updateDisplay();
   }}
 
@@ -311,15 +390,54 @@ def build_timer_html(
     remaining -= 0.25;
     if (remaining <= 0) {{
       remaining = 0;
-      running = false;
-      clearInterval(intervalId);
-      agitateNowBeep();
-      document.getElementById("pauseBtn").style.display = "none";
-      document.getElementById("nextBtn").style.display = "inline-block";
-      document.getElementById("prompt").textContent = steps[currentStep].name + " complete. Pour out & advance.";
-      document.getElementById("cue").textContent = "";
+      currentStep++;
+
+      if (currentStep >= steps.length) {{
+        running = false;
+        clearInterval(intervalId);
+        playSound("all_done");
+        document.getElementById("stepHeader").textContent = "Processing Complete";
+        document.getElementById("stepSub").textContent = "Hang film to dry (< 140°F)";
+        document.getElementById("timer").textContent = "DONE";
+        document.getElementById("prompt").textContent = "";
+        document.getElementById("cue").textContent = "";
+        document.getElementById("nextBtn").style.display = "none";
+        document.getElementById("pauseBtn").style.display = "none";
+        document.getElementById("startBtn").style.display = "none";
+        updateDisplay();
+        return;
+      }}
+
+      playSound("end_of_section");
+      remaining = steps[currentStep].duration_seconds;
+      agitateFired = false;
+      agitateHoldUntil = null;
+      pourLeadFired = false;
+
+      if (steps[currentStep].name === "Stabilizer") {{
+        running = false;
+        clearInterval(intervalId);
+        document.getElementById("pauseBtn").style.display = "none";
+        document.getElementById("resumeBtn").style.display = "none";
+        document.getElementById("nextBtn").style.display = "none";
+        document.getElementById("startBtn").style.display = "inline-block";
+        document.getElementById("stepHeader").textContent = steps[currentStep].name;
+        document.getElementById("stepSub").textContent = `Step ${{currentStep + 1}} of ${{steps.length}} (${{steps[currentStep].temp}})`;
+        document.getElementById("cue").textContent = "";
+        document.getElementById("prompt").textContent = "";
+      }} else {{
+        document.getElementById("pauseBtn").style.display = "inline-block";
+        document.getElementById("resumeBtn").style.display = "none";
+        document.getElementById("nextBtn").style.display = "none";
+        document.getElementById("startBtn").style.display = "none";
+        document.getElementById("stepHeader").textContent = steps[currentStep].name;
+        document.getElementById("stepSub").textContent = `Step ${{currentStep + 1}} of ${{steps.length}} (${{steps[currentStep].temp}})`;
+        document.getElementById("cue").textContent = "";
+        document.getElementById("prompt").textContent = "";
+      }}
+
+      renderRoadmap();
       updateDisplay();
-      return;
     }}
 
     const total = steps[currentStep].duration_seconds;
@@ -327,35 +445,62 @@ def build_timer_html(
     const hasAgitation = steps[currentStep].has_agitation;
     const cue = document.getElementById("cue");
 
-    if (hasAgitation && agitation.interval_seconds) {{
+    // 1. Highest Priority: Last 10 seconds = POUR OUT
+    if (pourLeadIn > 0 && remaining <= pourLeadIn && remaining > 0) {{
+      cue.textContent = `⚠️ POUR OUT ${{steps[currentStep].name.toUpperCase()}} NOW`;
+      if (!pourLeadFired && Math.ceil(remaining) === pourLeadIn) {{ pourLeadBeep(); pourLeadFired = true; }}
+    }}
+    // 2. Next Priority: First 10 seconds = POURING IN
+    else if (elapsed < pourLeadIn) {{
+      cue.textContent = `⚠️ POURING IN ${{steps[currentStep].name.toUpperCase()}}...`;
+    }}
+    // 3. Normal Agitation Logic
+    else if (hasAgitation && agitation.interval_seconds) {{
       const cont = agitation.continuous_seconds || 0;
-      if (elapsed < cont) {{
+      if (agitateHoldUntil !== null && remaining > agitateHoldUntil) {{
+        cue.textContent = "AGITATE NOW (4 inversions)";
+      }} else if (elapsed < cont) {{
         cue.textContent = `Continuous agitation (${{Math.ceil(cont - elapsed)}}s)`;
+        agitateFired = false;
+        agitateHoldUntil = null;
       }} else {{
         const cycle = (elapsed - cont) % agitation.interval_seconds;
         const untilNext = agitation.interval_seconds - cycle;
-        if (untilNext <= 10 && untilNext > 0.5) {{
-          cue.textContent = `Agitate in ${{Math.ceil(untilNext)}}s...`;
-          if (untilNext <= 3.25 && untilNext > 2.75) agitateHintBeep();
-        }} else if (untilNext <= 0.5 || cycle < 8) {{
+        if (untilNext <= 0.375) {{
           cue.textContent = "AGITATE NOW (4 inversions)";
-          if (cycle < 0.5) agitateNowBeep();
+          if (!agitateFired) {{ agitateNowBeep(); agitateFired = true; agitateHoldUntil = remaining - 4; }}
+        }} else if (untilNext <= 10) {{
+          cue.textContent = `Agitate in ${{Math.ceil(untilNext)}}s...`;
+          const sec = Math.round(untilNext);
+          if (sec >= 1 && sec <= 3 && Math.abs(untilNext - sec) < 0.2) agitateHintBeep();
+          agitateFired = false;
+          agitateHoldUntil = null;
         }} else {{
           cue.textContent = "";
+          agitateFired = false;
+          agitateHoldUntil = null;
         }}
       }}
+    }} else {{
+      // Clear cue if no agitation and not pouring
+      cue.textContent = ""; 
     }}
 
-    if (pourLeadIn > 0 && remaining <= pourLeadIn && remaining > 0) {{
-      cue.textContent = `Prepare to dump in ${{Math.ceil(remaining)}}s`;
-      if (Math.ceil(remaining) === pourLeadIn) pourLeadBeep();
-    }}
-
+    saveState();
     updateDisplay();
   }}
 
+  loadState();
   updateDisplay();
   renderRoadmap();
+  if (running) {{
+    document.getElementById("startBtn").style.display = "none";
+    document.getElementById("resumeBtn").style.display = "none";
+    document.getElementById("nextBtn").style.display = "none";
+    document.getElementById("pauseBtn").style.display = "inline-block";
+    if (intervalId) clearInterval(intervalId);
+    intervalId = setInterval(tick, 250);
+  }}
 </script>
 </body>
 </html>"""
@@ -380,6 +525,7 @@ with st.container(border=True):
             index=chem_options.index(current_chem) if current_chem in chem_options else 0,
             format_func=lambda k: chem_labels.get(k, k),
             key="chem_kit",
+            disabled=st.session_state.setup_locked,
         )
 
     with r1c2:
@@ -388,6 +534,7 @@ with st.container(border=True):
             options=list(VOLUME_OPTIONS.keys()),
             index=1,
             key="kit_volume",
+            disabled=st.session_state.setup_locked,
         )
 
     with r1c3:
@@ -399,6 +546,7 @@ with st.container(border=True):
             value=0,
             key="rolls_so_far",
             help="Whole rolls processed in this chemistry; increases dev time by the reuse rate.",
+            disabled=st.session_state.setup_locked,
         )
 
     r2c1, r2c2, r2c3 = st.columns([2, 2, 3])
@@ -414,6 +562,7 @@ with st.container(border=True):
             value=default_temp,
             key="bath_temp",
             format_func=lambda t: f"{t}°F" if not temp_to_c.get(t) else f"{t}°F ({temp_to_c.get(t)}°C)",
+            disabled=st.session_state.setup_locked,
         )
 
     with r2c2:
@@ -422,13 +571,53 @@ with st.container(border=True):
             options=list(PUSH_PULL_KEYS.keys()),
             index=0,
             key="push_pull",
+            disabled=st.session_state.setup_locked,
         )
 
     with r2c3:
         with st.container(horizontal=True, vertical_alignment="center"):
-            st.toggle("Pre-soak", key="pre_soak")
-            st.toggle("Stabilizer", key="stabilizer")
-            st.toggle("Safelight", key="safelight")
+            st.toggle("Pre-soak", key="pre_soak", disabled=st.session_state.setup_locked)
+            st.toggle("Stabilizer", key="stabilizer", disabled=st.session_state.setup_locked)
+            
+            components.html(
+                """
+                <style>
+                  body { margin: 0; font-family: "Source Sans Pro", sans-serif; color: #fafafa; display: flex; align-items: center; height: 100%; background: transparent; }
+                  .switch { position: relative; display: inline-block; width: 34px; height: 20px; margin-right: 10px; }
+                  .switch input { opacity: 0; width: 0; height: 0; }
+                  .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: rgba(255, 255, 255, 0.2); border-radius: 20px; transition: .2s; }
+                  .slider:before { position: absolute; content: ""; height: 14px; width: 14px; left: 3px; bottom: 3px; background-color: white; border-radius: 50%; transition: .2s; }
+                  input:checked + .slider { background-color: #ff5252; }
+                  input:checked + .slider:before { transform: translateX(14px); }
+                  label { cursor: pointer; font-size: 14px; user-select: none; display: flex; align-items: center; }
+                </style>
+                <label>
+                  <div class="switch">
+                    <input type="checkbox" id="sfToggle" onclick="toggle()">
+                    <span class="slider"></span>
+                  </div>
+                  Safelight
+                </label>
+                <script>
+                  function toggle() {
+                    const isDark = document.getElementById("sfToggle").checked;
+                    window.parent.postMessage({ type: 'TOGGLE_SAFELIGHT', isDark }, '*');
+                  }
+                </script>
+                """,
+                height=35,
+            )
+
+    lock_c1, lock_c2, lock_c3 = st.columns([4, 2, 2])
+    with lock_c3:
+        if st.session_state.setup_locked:
+            if st.button("🔓 Unlock Setup", key="unlock_setup", width="stretch"):
+                st.session_state.setup_locked = False
+                st.rerun()
+        else:
+            if st.button("🔒 Confirm & Lock Setup", key="lock_setup", type="primary", width="stretch"):
+                st.session_state.setup_locked = True
+                st.rerun()
 
 # --- Calculations ---
 selected_profile = CHEMISTRY_PROFILES.get(st.session_state.chem_kit, {})
@@ -486,8 +675,8 @@ html_code = build_timer_html(
     enabled_steps,
     agitation_sched,
     pour_lead_in=10,
-    safelight=st.session_state.safelight,
     raw_steps=raw_steps,
+    sounds=load_sound_data_uris(),
 )
 st.iframe(
     f"data:text/html;charset=utf-8,{urllib.parse.quote(html_code)}",
