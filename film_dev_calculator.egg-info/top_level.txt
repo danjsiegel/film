@@ -1,3 +1,2 @@
 app
-db
 film_app

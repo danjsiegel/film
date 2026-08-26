@@ -1,107 +1,102 @@
-from datetime import datetime
+import base64
 import json
 import os
-import sqlite3
 import urllib.parse
 import streamlit as st
 
-from db import (
-    ROLL_EQUIVALENTS,
-    create_batch,
-    create_tables,
-    get_active_batches,
-    get_all_batches,
-    get_batch_roll_history,
-    get_batch_status,
-    log_roll,
-)
+
+@st.cache_data
+def load_sound_data_uris():
+    names = ("alert", "end_of_section", "all_done", "do_it")
+    base = os.path.dirname(__file__)
+    out = {}
+    for n in names:
+        user = os.path.join(base, "sounds", f"{n}.mp3")
+        default = os.path.join(base, "sounds", "defaults", f"{n}.mp3")
+        path = user if os.path.exists(user) else default
+        with open(path, "rb") as f:
+            out[n] = "data:audio/mpeg;base64," + base64.b64encode(f.read()).decode()
+    return out
+
 
 @st.cache_data(ttl="1h", max_entries=10)
-def load_c41_data() -> dict:
-    data_path = os.path.join(os.path.dirname(__file__), "data", "cinestill_c41.json")
-    with open(data_path, "r") as f:
-        return json.load(f)
+def load_chemistry_profiles() -> dict:
+    data_dir = os.path.join(os.path.dirname(__file__), "data")
+    profiles = {}
+    for filename in os.listdir(data_dir):
+        if filename.endswith(".json"):
+            path = os.path.join(data_dir, filename)
+            with open(path, "r") as f:
+                profiles[filename.replace(".json", "")] = json.load(f)
+    return profiles
 
-C41 = load_c41_data()
+
+CHEMISTRY_PROFILES = load_chemistry_profiles()
 
 st.set_page_config(
-    page_title="Film Dev Deck",
+    page_title="Film Dev Timer",
     layout="wide",
-    page_icon=":material/movie:",
+    page_icon="🎞️",
     initial_sidebar_state="collapsed",
 )
 
-st.session_state.setdefault("db_initialized", False)
 st.session_state.setdefault("safelight", False)
-st.session_state.setdefault("enabled_steps", set())
-st.session_state.setdefault("pre_soak_enabled", True)
-
-if not st.session_state.db_initialized:
-    create_tables()
-    st.session_state.db_initialized = True
-
-if not st.session_state.enabled_steps:
-    st.session_state.enabled_steps = {
-        s["name"]
-        for s in C41["process_steps"]
-        if s["name"] != "Pre-Soak (Optional)"
-    }
+st.session_state.setdefault("pre_soak", True)
+st.session_state.setdefault("stabilizer", True)
+st.session_state.setdefault(
+    "chem_kit",
+    list(CHEMISTRY_PROFILES.keys())[0] if CHEMISTRY_PROFILES else None,
+)
 
 if st.session_state.safelight:
     st.markdown(
         """
         <style>
-        [data-testid="stAppViewContainer"] { background: #1a0505 !important; }
-        [data-testid="stHeader"] { background: #2d0a0a !important; }
-        [data-testid="stToolbar"] { color: #ff8a80 !important; }
-        .stMetric { background: #2d0a0a !important; border: 1px solid #5d1a1a !important; }
+        [data-testid="stAppViewContainer"] { background: #120000 !important; }
+        [data-testid="stHeader"] { background: #1f0000 !important; }
+        .stMetric { background: #220000 !important; border: 1px solid #5c0000 !important; }
         .stMetric label { color: #ff8a80 !important; }
         .stMetric [data-testid="stMetricValue"] { color: #ff5252 !important; }
         .stMetric [data-testid="stMetricDelta"] { color: #ff8a80 !important; }
-        .stSelectbox label, .stSlider label { color: #ff8a80 !important; }
-        .stButton button { background: #5d1a1a !important; color: #ff5252 !important; }
-        .stButton button[data-testid="baseButton-primary"] { background: #b71c1c !important; color: #fff !important; }
-        h1, h2, h3, p, .stMarkdown { color: #ff5252 !important; }
-        [data-testid="stDivider"] { border-color: #5d1a1a !important; }
-        [data-testid="stSidebar"] { background: #1a0505 !important; }
+        h1, h2, h3, p, span, label { color: #ff5252 !important; }
+        button { background: #3d0000 !important; color: #ff8a80 !important; border-color: #5c0000 !important; }
         </style>
         """,
         unsafe_allow_html=True,
     )
-    st.markdown(
-        '<div style="background:#b71c1c;color:#fff;padding:6px 12px;border-radius:6px;'
-        'font-size:14px;font-weight:600;text-align:center;margin-bottom:12px;">'
-        '👁️ Safelight mode active — red light only'
-        '</div>',
-        unsafe_allow_html=True,
-    )
+
+VOLUME_OPTIONS = {
+    "Pint [473ml]": "pint",
+    "Quart [946ml]": "quart",
+    "Gallon [3.78L]": "gallon",
+}
+
+PUSH_PULL_KEYS = {
+    "Normal": "normal",
+    "Push +1": "push_+1",
+    "Push +2": "push_+2",
+    "Push +3": "push_+3",
+    "Pull -1": "pull_-1",
+}
 
 
-def get_volume_key(volume_ml: int) -> str:
-    if volume_ml <= 500:
-        return "pint"
-    elif volume_ml <= 1500:
-        return "quart"
-    return "gallon"
+def fmt_seconds(total_seconds: int) -> str:
+    mins, secs = divmod(total_seconds, 60)
+    return f"{mins}:{secs:02d}"
 
 
-def calculate_dev_time(
-    base_time_min: float, volume_ml: int, roll_equivs: float
-) -> dict:
-    vol_key = get_volume_key(volume_ml)
-    rate = C41["reuse_rules"][vol_key]["increase_per_roll"]
-    multiplier = 1.0 + (roll_equivs * rate)
+def calculate_dev_time(profile: dict, base_time_min: float, vol_key: str, rolls: float) -> dict:
+    rate = profile.get("reuse_rules", {}).get(vol_key, {}).get("increase_per_roll", 0.0)
+    multiplier = 1.0 + (rolls * rate)
     total_minutes = base_time_min * multiplier
     total_seconds = round(total_minutes * 60)
-    mins, secs = divmod(total_seconds, 60)
     return {
         "vol_key": vol_key,
-        "rate_pct": rate * 100,
-        "multiplier": multiplier,
+        "rate_pct": round(rate * 100, 2),
+        "multiplier": round(multiplier, 3),
         "total_seconds": total_seconds,
-        "formatted": f"{mins}:{secs:02d}",
-        "decimal_minutes": round(total_minutes, 2),
-        "extra_seconds": total_seconds - round(base_time_min * 60),
+        "formatted": fmt_seconds(total_seconds),
+        "added_seconds": total_seconds - round(base_time_min * 60),
     }
 
 
@@ -111,10 +106,12 @@ def build_timer_html(
     pour_lead_in,
     safelight=False,
     raw_steps=None,
+    sounds=None,
 ):
     steps_json = json.dumps(steps)
     agitation_json = json.dumps(agitation_schedule)
     raw_steps_json = json.dumps(raw_steps or [])
+    sounds_json = json.dumps(sounds or {})
     safelight_css = (
         "body { background: #120000 !important; color: #ff5252 !important; } "
         ".btn-primary { background: #b71c1c !important; } "
@@ -130,37 +127,37 @@ def build_timer_html(
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  html, body {{ height: 100%; overflow: hidden; background: #0f1117; color: #f0f2f6; font-family: -apple-system, system-ui, sans-serif; }}
+  html, body {{ height: 100%; overflow: hidden; background: #0b0f19; color: #f8fafc; font-family: -apple-system, system-ui, sans-serif; }}
   body {{ display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 12px; }}
   {safelight_css}
-  .step-header {{ font-size: 24px; font-weight: 700; text-align: center; margin-bottom: 4px; }}
-  .step-subtitle {{ font-size: 15px; color: #8a99a8; margin-bottom: 8px; }}
-  .timer-display {{ font-size: 104px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; margin: 6px 0; cursor: pointer; user-select: none; }}
-  .timer-normal {{ color: #00e676; }}
-  .timer-warning {{ color: #ffab00; }}
-  .timer-danger {{ color: #ff5252; animation: pulse 0.7s infinite; }}
+  .step-header {{ font-size: 30px; font-weight: 700; text-align: center; margin-bottom: 2px; }}
+  .step-subtitle {{ font-size: 14px; color: #94a3b8; margin-bottom: 6px; }}
+  .timer-display {{ font-size: 110px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; margin: 4px 0; cursor: pointer; user-select: none; }}
+  .timer-normal {{ color: #10b981; }}
+  .timer-warning {{ color: #f59e0b; }}
+  .timer-danger {{ color: #ef4444; animation: pulse 0.7s infinite; }}
   @keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: 0.35; }} }}
-  .cue {{ font-size: 22px; font-weight: 600; color: #40c4ff; min-height: 32px; text-align: center; margin-bottom: 12px; }}
-  .prompt {{ font-size: 18px; color: #ffd740; min-height: 26px; text-align: center; margin-bottom: 12px; }}
-  .controls {{ display: flex; gap: 14px; width: 100%; max-width: 540px; }}
-  .btn {{ flex: 1; min-height: 68px; font-size: 24px; font-weight: 700; border: none; border-radius: 14px; background: #262c36; color: #fff; cursor: pointer; }}
+  .cue {{ font-size: 24px; font-weight: 600; color: #38bdf8; min-height: 28px; text-align: center; margin-bottom: 10px; }}
+  .prompt {{ font-size: 16px; color: #fbbf24; min-height: 24px; text-align: center; margin-bottom: 10px; }}
+  .controls {{ display: flex; gap: 12px; width: 100%; max-width: 500px; }}
+  .btn {{ flex: 1; min-height: 72px; font-size: 24px; font-weight: 700; border: none; border-radius: 12px; background: #1e293b; color: #fff; cursor: pointer; }}
   .btn:active {{ transform: scale(0.98); }}
   .btn-primary {{ background: #0284c7; }}
   .btn-success {{ background: #16a34a; }}
   .btn-danger {{ background: #dc2626; }}
-  .progress-wrap {{ width: 100%; max-width: 540px; height: 14px; background: #1e232d; border-radius: 7px; margin: 16px 0 10px; overflow: hidden; }}
+  .progress-wrap {{ width: 100%; max-width: 500px; height: 16px; background: #1e293b; border-radius: 6px; margin: 14px 0 8px; overflow: hidden; cursor: pointer; }}
   .progress-bar {{ height: 100%; background: #0284c7; width: 0%; transition: width 0.25s linear; }}
-  .roadmap {{ display: flex; gap: 0; justify-content: center; align-items: center; width: 100%; max-width: 800px; margin-top: 12px; flex-wrap: wrap; }}
-  .step-node {{ padding: 6px 10px; border-radius: 6px; background: #1e232d; font-size: 12px; font-weight: 600; color: #8a99a8; text-align: center; white-space: nowrap; }}
+  .roadmap {{ display: flex; gap: 4px; justify-content: center; align-items: center; width: 100%; max-width: 750px; margin-top: 10px; flex-wrap: wrap; }}
+  .step-node {{ padding: 5px 8px; border-radius: 6px; background: #1e293b; font-size: 11px; font-weight: 600; color: #64748b; text-align: center; white-space: nowrap; }}
   .step-node.active {{ background: #0284c7; color: #fff; }}
   .step-node.completed {{ background: #16a34a; color: #fff; }}
-  .step-node.disabled {{ background: #161b22; color: #57606a; opacity: 0.5; text-decoration: line-through; }}
-  .step-arrow {{ color: #57606a; font-size: 16px; margin: 0 6px; }}
+  .step-node.disabled {{ background: #161b22; color: #57606a; opacity: 0.4; text-decoration: line-through; }}
+  .step-arrow {{ color: #57606a; font-size: 14px; margin: 0 4px; }}
 </style>
 </head>
 <body>
   <div class="step-header" id="stepHeader">Ready</div>
-  <div class="step-subtitle" id="stepSub">Select settings & start when ready</div>
+  <div class="step-subtitle" id="stepSub">Set chemistry & start when ready</div>
   <div class="timer-display timer-normal" id="timer" onclick="seekTimer(event)">0:00</div>
   <div class="cue" id="cue"></div>
   <div class="prompt" id="prompt"></div>
@@ -169,10 +166,10 @@ def build_timer_html(
     <button class="btn btn-primary" id="startBtn" onclick="startStep()">Start Step</button>
     <button class="btn btn-danger" id="pauseBtn" onclick="pauseTimer()" style="display:none">Pause</button>
     <button class="btn btn-primary" id="resumeBtn" onclick="startStep()" style="display:none">Resume</button>
-    <button class="btn btn-success" id="nextBtn" onclick="nextStep()" style="display:none">Next Bath →</button>
+    <button class="btn btn-success" id="nextBtn" onclick="nextStep()" style="display:none">Next Bath</button>
   </div>
 
-  <div class="progress-wrap" id="progressWrap"><div class="progress-bar" id="progressBar"></div></div>
+  <div class="progress-wrap" id="progressWrap" onclick="seekTimer(event)"><div class="progress-bar" id="progressBar"></div></div>
   <div class="roadmap" id="roadmap"></div>
 
 <script>
@@ -193,18 +190,36 @@ def build_timer_html(
     if (audioCtx.state === "suspended") audioCtx.resume();
   }}
 
-  function beep(freq, dur, type="sine") {{
+  function playToneAt(freq, delay, dur, type="sine", gainVal=0.12) {{
     ensureAudio();
+    const t0 = audioCtx.currentTime + delay;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.type = type;
     osc.frequency.value = freq;
-    gain.gain.value = 0.3;
+    gain.gain.value = gainVal;
     osc.connect(gain);
     gain.connect(audioCtx.destination);
-    osc.start();
-    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
-    osc.stop(audioCtx.currentTime + dur);
+    osc.start(t0);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.stop(t0 + dur);
+  }}
+
+  function stepCompleteChime() {{
+    playToneAt(659, 0, 0.18, "sine", 0.12);
+    playToneAt(784, 0.16, 0.18, "sine", 0.12);
+  }}
+
+  function agitateHintBeep() {{
+    playToneAt(880, 0, 0.15, "sine", 0.10);
+  }}
+
+  function agitateNowBeep() {{
+    playToneAt(1050, 0, 0.2, "square", 0.15);
+  }}
+
+  function pourLeadBeep() {{
+    playToneAt(440, 0, 0.2, "sine", 0.10);
   }}
 
   function renderRoadmap() {{
@@ -229,7 +244,7 @@ def build_timer_html(
 
   function updateDisplay() {{
     const el = document.getElementById("timer");
-    el.textContent = fmt(Math.max(0, remaining));
+    el.textContent = remaining <= 0 ? "0:00" : fmt(Math.max(0, remaining));
     const total = steps[currentStep]?.duration_seconds || 1;
     const pct = ((total - remaining) / total) * 100;
     document.getElementById("progressBar").style.width = pct + "%";
@@ -243,6 +258,7 @@ def build_timer_html(
     if (remaining <= 0) remaining = steps[currentStep].duration_seconds;
     document.getElementById("stepHeader").textContent = steps[currentStep].name;
     document.getElementById("stepSub").textContent = `Step ${{currentStep + 1}} of ${{steps.length}} (${{steps[currentStep].temp}})`;
+    document.getElementById("cue").textContent = "";
     document.getElementById("prompt").textContent = "";
     document.getElementById("startBtn").style.display = "none";
     document.getElementById("resumeBtn").style.display = "none";
@@ -265,13 +281,15 @@ def build_timer_html(
     if (intervalId) clearInterval(intervalId);
     currentStep++;
     if (currentStep >= steps.length) {{
-      document.getElementById("stepHeader").textContent = "Batch Processing Complete 🎉";
+      document.getElementById("stepHeader").textContent = "Processing Complete";
       document.getElementById("stepSub").textContent = "Hang film to dry (< 140°F)";
       document.getElementById("timer").textContent = "DONE";
       document.getElementById("prompt").textContent = "";
       document.getElementById("cue").textContent = "";
       document.getElementById("nextBtn").style.display = "none";
-      beep(880, 0.4);
+      document.getElementById("pauseBtn").style.display = "none";
+      document.getElementById("startBtn").style.display = "none";
+      stepCompleteChime();
       return;
     }}
     remaining = steps[currentStep].duration_seconds;
@@ -281,8 +299,7 @@ def build_timer_html(
 
   function seekTimer(event) {{
     if (currentStep >= steps.length) return;
-    const el = document.getElementById("timer");
-    const rect = el.getBoundingClientRect();
+    const rect = event.currentTarget.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
     const total = steps[currentStep].duration_seconds || 0;
     remaining = total * (1 - pct);
@@ -296,10 +313,10 @@ def build_timer_html(
       remaining = 0;
       running = false;
       clearInterval(intervalId);
-      beep(880, 1.2);
+      agitateNowBeep();
       document.getElementById("pauseBtn").style.display = "none";
       document.getElementById("nextBtn").style.display = "inline-block";
-      document.getElementById("prompt").textContent = steps[currentStep].name + " finished! Pour out & advance.";
+      document.getElementById("prompt").textContent = steps[currentStep].name + " complete. Pour out & advance.";
       document.getElementById("cue").textContent = "";
       updateDisplay();
       return;
@@ -313,16 +330,16 @@ def build_timer_html(
     if (hasAgitation && agitation.interval_seconds) {{
       const cont = agitation.continuous_seconds || 0;
       if (elapsed < cont) {{
-        cue.textContent = `Continuous Agitation (${{Math.ceil(cont - elapsed)}}s)`;
+        cue.textContent = `Continuous agitation (${{Math.ceil(cont - elapsed)}}s)`;
       }} else {{
         const cycle = (elapsed - cont) % agitation.interval_seconds;
         const untilNext = agitation.interval_seconds - cycle;
         if (untilNext <= 10 && untilNext > 0.5) {{
           cue.textContent = `Agitate in ${{Math.ceil(untilNext)}}s...`;
-          if (untilNext <= 3.25 && untilNext > 2.75) beep(880, 0.3);
+          if (untilNext <= 3.25 && untilNext > 2.75) agitateHintBeep();
         }} else if (untilNext <= 0.5 || cycle < 8) {{
-          cue.textContent = "⚡ AGITATE NOW (4 Inversions)";
-          if (cycle < 0.5) beep(1050, 0.6, "square");
+          cue.textContent = "AGITATE NOW (4 inversions)";
+          if (cycle < 0.5) agitateNowBeep();
         }} else {{
           cue.textContent = "";
         }}
@@ -330,7 +347,8 @@ def build_timer_html(
     }}
 
     if (pourLeadIn > 0 && remaining <= pourLeadIn && remaining > 0) {{
-      cue.textContent = `⚠️ Prepare to dump in ${{Math.ceil(remaining)}}s`;
+      cue.textContent = `Prepare to dump in ${{Math.ceil(remaining)}}s`;
+      if (Math.ceil(remaining) === pourLeadIn) pourLeadBeep();
     }}
 
     updateDisplay();
@@ -343,130 +361,125 @@ def build_timer_html(
 </html>"""
 
 
-# --- Top App Navigation & Controls ---
-st.title("CineStill C-41 development deck", text_alignment="center")
+# --- 1. Top Setup Cockpit ---
+with st.container(border=True):
+    r1c1, r1c2, r1c3 = st.columns([3, 2, 2])
+    with r1c1:
+        chem_options = list(CHEMISTRY_PROFILES.keys())
+        chem_labels = {
+            k: f"{CHEMISTRY_PROFILES[k].get('vendor', '')} {CHEMISTRY_PROFILES[k].get('process', '')}".strip()
+            for k in chem_options
+        }
+        current_chem = st.session_state.chem_kit
+        if current_chem not in chem_options:
+            current_chem = chem_options[0] if chem_options else None
+            st.session_state.chem_kit = current_chem
+        st.selectbox(
+            "Chemistry kit",
+            options=chem_options,
+            index=chem_options.index(current_chem) if current_chem in chem_options else 0,
+            format_func=lambda k: chem_labels.get(k, k),
+            key="chem_kit",
+        )
 
-with st.container(horizontal=True, horizontal_alignment="distribute"):
-    active_batches = get_active_batches()
-    batch_map = {f"{b['name']} ({b['volume_ml']}ml)": b for b in active_batches}
+    with r1c2:
+        st.selectbox(
+            "Kit volume / size",
+            options=list(VOLUME_OPTIONS.keys()),
+            index=1,
+            key="kit_volume",
+        )
 
-    batch_name_selected = st.selectbox(
-        "Active batch",
-        options=list(batch_map.keys()) if batch_map else ["No active batch"],
-        key="active_batch_select",
-    )
-    current_batch = (
-        batch_map.get(batch_name_selected) if batch_map else None
-    )
+    with r1c3:
+        st.number_input(
+            "Rolls already processed",
+            min_value=0,
+            max_value=20,
+            step=1,
+            value=0,
+            key="rolls_so_far",
+            help="Whole rolls processed in this chemistry; increases dev time by the reuse rate.",
+        )
 
-    temp_f = st.select_slider(
-        "Bath temp (°F)",
-        options=C41["temperatures_f"],
-        value=102,
-        key="bath_temp_slider",
-        format_func=lambda x: f"{x}°F ({dict(zip(C41['temperatures_f'], C41['temperatures_c'])).get(x)}°C)",
-    )
+    r2c1, r2c2, r2c3 = st.columns([2, 2, 3])
+    with r2c1:
+        selected_profile = CHEMISTRY_PROFILES.get(st.session_state.chem_kit, {})
+        temps_f = selected_profile.get("temperatures_f", [72, 75, 80, 85, 90, 95, 102])
+        temps_c = selected_profile.get("temperatures_c", [])
+        temp_to_c = dict(zip(temps_f, temps_c)) if temps_c else {}
+        default_temp = 102 if 102 in temps_f else (temps_f[-1] if temps_f else 75)
+        temp_f = st.select_slider(
+            "Bath temperature (°F)",
+            options=temps_f,
+            value=default_temp,
+            key="bath_temp",
+            format_func=lambda t: f"{t}°F" if not temp_to_c.get(t) else f"{t}°F ({temp_to_c.get(t)}°C)",
+        )
 
-    adj_choice = st.selectbox(
-        "Push / pull",
-        ["Normal", "Push +1", "Push +2", "Push +3", "Pull -1"],
-        index=0,
-        key="push_pull_select",
-    )
+    with r2c2:
+        push_pull = st.selectbox(
+            "Push / pull",
+            options=list(PUSH_PULL_KEYS.keys()),
+            index=0,
+            key="push_pull",
+        )
 
-    st.toggle("Safelight view", key="safelight")
+    with r2c3:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.toggle("Pre-soak", key="pre_soak")
+            st.toggle("Stabilizer", key="stabilizer")
+            st.toggle("Safelight", key="safelight")
 
-pre_soak_enabled = st.toggle("Pre-soak", value=True, key="pre_soak_toggle")
-if pre_soak_enabled:
-    st.session_state.enabled_steps.add("Pre-Soak (Optional)")
-else:
-    st.session_state.enabled_steps.discard("Pre-Soak (Optional)")
-
-# --- Calculation & Quick Summary Card ---
-adj_key = (
-    adj_choice.lower().replace(" ", "_")
-    if adj_choice != "Normal"
-    else "normal"
-)
-base_time = C41["times"][adj_key].get(str(temp_f))
+# --- Calculations ---
+selected_profile = CHEMISTRY_PROFILES.get(st.session_state.chem_kit, {})
+vol_key = VOLUME_OPTIONS[st.session_state.kit_volume]
+rolls = st.session_state.rolls_so_far
+push_key = PUSH_PULL_KEYS[st.session_state.push_pull]
+base_time = selected_profile.get("times", {}).get(push_key, {}).get(str(st.session_state.bath_temp))
 
 if base_time is None:
-    st.error(
-        f"❌ **{adj_choice}** is not supported or recommended at **{temp_f}°F** in the CineStill charts."
-    )
+    st.error(f"**{st.session_state.push_pull}** is not supported at **{st.session_state.bath_temp}°F** for this chemistry profile.")
     st.stop()
 
-roll_equivs = (
-    current_batch["roll_equivalents"] if current_batch else 0.0
-)
-vol_ml = current_batch["volume_ml"] if current_batch else 946
-calc = calculate_dev_time(base_time, vol_ml, roll_equivs)
+calc = calculate_dev_time(selected_profile, base_time, vol_key, rolls)
 
-st.divider()
+# --- 2. Single Verdict ---
+with st.container(border=True):
+    v1, v2, v3 = st.columns(3)
+    with v1:
+        st.metric("Final dev time", calc["formatted"])
+    with v2:
+        st.metric(
+            "Added seconds",
+            f"+{calc['added_seconds']}s" if calc["added_seconds"] > 0 else "Fresh chemistry",
+        )
+    with v3:
+        c_str = temp_to_c.get(st.session_state.bath_temp)
+        st.metric(
+            "Bath temperature",
+            f"{st.session_state.bath_temp}°F ({c_str}°C)" if c_str is not None else f"{st.session_state.bath_temp}°F",
+        )
 
-# Direct Verdict Card
-c1, c2, c3, c4 = st.columns(4)
-c1.metric(
-    "Target developer time",
-    calc["formatted"],
-    delta=(
-        f"+{calc['extra_seconds']}s reuse adjustment"
-        if calc["extra_seconds"] > 0
-        else "Fresh chemistry"
-    ),
-)
-c2.metric("Bath temperature", f"{temp_f}°F")
-c3.metric(
-    "Logged exhaustion",
-    f"{roll_equivs:.1f} rolls",
-    delta=f"{current_batch['name']}" if current_batch else "No batch",
-)
-c4.metric("Reuse rate", f"+{calc['rate_pct']}% / roll", help="Based on batch volume")
+if st.session_state.push_pull != "Normal" and rolls > 0:
+    st.warning("⚠️ **Push warning:** Weakened developer is not recommended for push processing.")
 
-# Push Warning on Reused Dev
-if adj_choice.startswith("Push") and roll_equivs > 0:
-    st.warning(
-        ":material/warning: **Push warning:** CineStill does not recommend reusing weakened developer for push processing."
-    )
-
-# --- Darkroom Timer ---
+# --- 3. Darkroom Timer HUD ---
 raw_steps = [
-    {
-        "name": "Pre-Soak (Optional)",
-        "duration_seconds": 60,
-        "temp": f"{temp_f}°F",
-        "has_agitation": False,
-    },
-    {
-        "name": "Developer",
-        "duration_seconds": calc["total_seconds"],
-        "temp": f"{temp_f}°F",
-        "has_agitation": True,
-    },
-    {
-        "name": "Bleach & Fix (Blix)",
-        "duration_seconds": 8 * 60,
-        "temp": "75°F–105°F",
-        "has_agitation": True,
-    },
-    {
-        "name": "Wash",
-        "duration_seconds": 3 * 60,
-        "temp": "75°F–105°F",
-        "has_agitation": False,
-    },
-    {
-        "name": "Stabilizer",
-        "duration_seconds": 45,
-        "temp": "Room Temp",
-        "has_agitation": False,
-    },
+    {"name": "Pre-Soak (Optional)", "duration_seconds": 60, "temp": f"{st.session_state.bath_temp}°F", "has_agitation": False},
+    {"name": "Developer", "duration_seconds": calc["total_seconds"], "temp": f"{st.session_state.bath_temp}°F", "has_agitation": True},
+    {"name": "Bleach & Fix (Blix)", "duration_seconds": 8 * 60, "temp": "75°F–105°F", "has_agitation": True},
+    {"name": "Wash", "duration_seconds": 3 * 60, "temp": "75°F–105°F", "has_agitation": False},
+    {"name": "Stabilizer", "duration_seconds": 45, "temp": "Room temp", "has_agitation": False},
 ]
-enabled_steps = [
-    s for s in raw_steps if s["name"] in st.session_state.enabled_steps
-]
-agitation_sched = C41["agitation_schedule"].get(
-    str(temp_f), C41["agitation_schedule"]["80"]
+enabled_names = {"Developer", "Bleach & Fix (Blix)", "Wash"}
+if st.session_state.pre_soak:
+    enabled_names.add("Pre-Soak (Optional)")
+if st.session_state.stabilizer:
+    enabled_names.add("Stabilizer")
+enabled_steps = [s for s in raw_steps if s["name"] in enabled_names]
+
+agitation_sched = selected_profile.get("agitation_schedule", {}).get(
+    str(st.session_state.bath_temp), {"continuous_seconds": 60, "interval_seconds": 120}
 )
 
 html_code = build_timer_html(
@@ -476,43 +489,8 @@ html_code = build_timer_html(
     safelight=st.session_state.safelight,
     raw_steps=raw_steps,
 )
-st.iframe(f"data:text/html;charset=utf-8,{urllib.parse.quote(html_code)}", height=470, width="stretch")
-
-# --- Quick Action Bench Bar ---
-with st.container(horizontal=True):
-    log_format = st.selectbox(
-        "Log processed film",
-        list(ROLL_EQUIVALENTS.keys()),
-        index=3,
-        label_visibility="collapsed",
-    )
-    if st.button("Log roll to active batch", type="primary", icon=":material/check:", width="stretch") and current_batch:
-        log_roll(current_batch["id"], log_format)
-        st.toast(
-            f"Logged {log_format} (+{ROLL_EQUIVALENTS[log_format]} roll equivalent) to {current_batch['name']}!"
-        )
-        st.rerun()
-
-    with st.popover("Batch & mix admin", icon=":material/settings:"):
-        with st.form("create_batch", border=False):
-            st.subheader("Create new batch")
-            nb_name = st.text_input("Name", value="Quart batch")
-            nb_vol = st.selectbox(
-                "Volume",
-                ["1 Quart (946 ml)", "1 Pint (473 ml)", "1 Gallon (3.78 L)"],
-            )
-            submitted = st.form_submit_button("Create batch", icon=":material/add:")
-            if submitted:
-                ml = {
-                    "1 Pint (473 ml)": 473,
-                    "1 Quart (946 ml)": 946,
-                    "1 Gallon (3.78 L)": 3780,
-                }[nb_vol]
-                create_batch(nb_name, ml)
-                st.success("Batch created!")
-                st.rerun()
-
-        st.divider()
-        st.subheader("Mix ratios (water temp: 120°F)")
-        st.caption("Quart: 20oz water + 8oz Dev A + 2oz Dev B + 2oz Dev C")
-        st.caption("Pint: 10oz water + 4oz Dev A + 1oz Dev B + 1oz Dev C")
+st.iframe(
+    f"data:text/html;charset=utf-8,{urllib.parse.quote(html_code)}",
+    height=420,
+    width="stretch",
+)

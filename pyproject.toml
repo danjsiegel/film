@@ -15,4 +15,4 @@ dependencies = [
 film = "film_app:main"
 
 [tool.setuptools]
-py-modules = ["app", "db", "film_app"]
+py-modules = ["app", "film_app"]
