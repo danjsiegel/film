@@ -28,6 +28,7 @@
     "95": { "continuous_seconds": 10, "interval_seconds": 30 },
     "102": { "continuous_seconds": 10, "interval_seconds": 30 }
   },
+  "blix_agitation_schedule": { "continuous_seconds": 10, "interval_seconds": 30 },
   "process_steps": [
     { "step": 1, "name": "Pre-Soak (Optional)", "time": "1 min", "temp": "Developer Temp", "agitation": "None" },
     { "step": 2, "name": "Developer", "time": "dynamic", "temp": "Selected Temp", "agitation": "dynamic" },

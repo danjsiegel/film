@@ -31,8 +31,6 @@ def load_chemistry_profiles() -> dict:
     return profiles
 
 
-import streamlit.components.v1 as components
-
 CHEMISTRY_PROFILES = load_chemistry_profiles()
 
 st.markdown(
@@ -51,7 +49,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-components.html(
+st.markdown(
     """
     <script>
     const parentWindow = window.parent;
@@ -73,7 +71,7 @@ components.html(
     }
     </script>
     """,
-    height=0, width=0
+    unsafe_allow_html=True,
 )
 
 st.set_page_config(
@@ -132,11 +130,13 @@ def build_timer_html(
     pour_lead_in,
     raw_steps=None,
     sounds=None,
+    blix_agitation_schedule=None,
 ):
     steps_json = json.dumps(steps)
     agitation_json = json.dumps(agitation_schedule)
     raw_steps_json = json.dumps(raw_steps or [])
     sounds_json = json.dumps(sounds or {})
+    blix_agitation_json = json.dumps(blix_agitation_schedule or {"continuous_seconds": 10, "interval_seconds": 30})
 
     return f"""<!DOCTYPE html>
 <html>
@@ -178,7 +178,7 @@ def build_timer_html(
 <body>
   <div class="step-header" id="stepHeader">Ready</div>
   <div class="step-subtitle" id="stepSub">Set chemistry & start when ready</div>
-  <div class="timer-display timer-normal" id="timer" onclick="seekTimer(event)">0:00</div>
+  <div class="timer-display timer-normal" id="timer">0:00</div>
   <div class="cue" id="cue"></div>
   <div class="prompt" id="prompt"></div>
 
@@ -196,6 +196,7 @@ def build_timer_html(
   if ('wakeLock' in navigator) {{ navigator.wakeLock.request('screen').catch(() => {{}}); }}
   const steps = {steps_json};
   const agitation = {agitation_json};
+  const blixAgitation = {blix_agitation_json};
   const rawSteps = {raw_steps_json};
   const pourLeadIn = {pour_lead_in};
   const SOUNDS = {sounds_json};
@@ -445,46 +446,59 @@ def build_timer_html(
     const hasAgitation = steps[currentStep].has_agitation;
     const cue = document.getElementById("cue");
 
-    // 1. Highest Priority: Last 10 seconds = POUR OUT
+    const isBlix = steps[currentStep].name === "Bleach & Fix (Blix)";
+    const activeAgitation = (hasAgitation && agitation.interval_seconds)
+        ? (isBlix ? blixAgitation : agitation)
+        : null;
+    const parts = [];
+
+    // 1. POUR OUT
     if (pourLeadIn > 0 && remaining <= pourLeadIn && remaining > 0) {{
-      cue.textContent = `⚠️ POUR OUT ${{steps[currentStep].name.toUpperCase()}} NOW`;
-      if (!pourLeadFired && Math.ceil(remaining) === pourLeadIn) {{ pourLeadBeep(); pourLeadFired = true; }}
+      parts.push(`⚠️ POUR OUT ${{steps[currentStep].name.toUpperCase()}} NOW`);
+      if (!pourLeadFired && Math.ceil(remaining) === pourLeadIn) {{
+        pourLeadBeep(); pourLeadFired = true;
+      }}
     }}
-    // 2. Next Priority: First 10 seconds = POURING IN
-    else if (elapsed < pourLeadIn) {{
-      cue.textContent = `⚠️ POURING IN ${{steps[currentStep].name.toUpperCase()}}...`;
+
+    // 2. POURING IN
+    if (elapsed < pourLeadIn) {{
+      parts.push(`⚠️ POURING IN ${{steps[currentStep].name.toUpperCase()}}...`);
     }}
-    // 3. Normal Agitation Logic
-    else if (hasAgitation && agitation.interval_seconds) {{
-      const cont = agitation.continuous_seconds || 0;
+
+    // 3. Agitation (always evaluated; text appended if present)
+    if (activeAgitation) {{
+      const cont = activeAgitation.continuous_seconds || 0;
+      let agitationText = "";
       if (agitateHoldUntil !== null && remaining > agitateHoldUntil) {{
-        cue.textContent = "AGITATE NOW (4 inversions)";
+        agitationText = "AGITATE NOW (4 inversions)";
       }} else if (elapsed < cont) {{
-        cue.textContent = `Continuous agitation (${{Math.ceil(cont - elapsed)}}s)`;
+        agitationText = `Continuous agitation (${{Math.ceil(cont - elapsed)}}s)`;
         agitateFired = false;
         agitateHoldUntil = null;
       }} else {{
-        const cycle = (elapsed - cont) % agitation.interval_seconds;
-        const untilNext = agitation.interval_seconds - cycle;
+        const cycle = (elapsed - cont) % activeAgitation.interval_seconds;
+        const untilNext = activeAgitation.interval_seconds - cycle;
         if (untilNext <= 0.375) {{
-          cue.textContent = "AGITATE NOW (4 inversions)";
-          if (!agitateFired) {{ agitateNowBeep(); agitateFired = true; agitateHoldUntil = remaining - 4; }}
+          agitationText = "AGITATE NOW (4 inversions)";
+          if (!agitateFired) {{
+            agitateNowBeep(); agitateFired = true;
+            agitateHoldUntil = remaining - 4;
+          }}
         }} else if (untilNext <= 10) {{
-          cue.textContent = `Agitate in ${{Math.ceil(untilNext)}}s...`;
+          agitationText = `Agitate in ${{Math.ceil(untilNext)}}s...`;
           const sec = Math.round(untilNext);
           if (sec >= 1 && sec <= 3 && Math.abs(untilNext - sec) < 0.2) agitateHintBeep();
           agitateFired = false;
           agitateHoldUntil = null;
         }} else {{
-          cue.textContent = "";
           agitateFired = false;
           agitateHoldUntil = null;
         }}
       }}
-    }} else {{
-      // Clear cue if no agitation and not pouring
-      cue.textContent = ""; 
+      if (agitationText) parts.push(agitationText);
     }}
+
+    cue.textContent = parts.length ? parts.join(" | ") : "";
 
     saveState();
     updateDisplay();
@@ -579,7 +593,7 @@ with st.container(border=True):
             st.toggle("Pre-soak", key="pre_soak", disabled=st.session_state.setup_locked)
             st.toggle("Stabilizer", key="stabilizer", disabled=st.session_state.setup_locked)
             
-            components.html(
+            st.markdown(
                 """
                 <style>
                   body { margin: 0; font-family: "Source Sans Pro", sans-serif; color: #fafafa; display: flex; align-items: center; height: 100%; background: transparent; }
@@ -600,12 +614,12 @@ with st.container(border=True):
                 </label>
                 <script>
                   function toggle() {
-                    const isDark = document.getElementById("sfToggle").checked;
+                    const isDark = document.getElementById('sfToggle').checked;
                     window.parent.postMessage({ type: 'TOGGLE_SAFELIGHT', isDark }, '*');
                   }
                 </script>
                 """,
-                height=35,
+                unsafe_allow_html=True,
             )
 
     lock_c1, lock_c2, lock_c3 = st.columns([4, 2, 2])
@@ -670,6 +684,10 @@ enabled_steps = [s for s in raw_steps if s["name"] in enabled_names]
 agitation_sched = selected_profile.get("agitation_schedule", {}).get(
     str(st.session_state.bath_temp), {"continuous_seconds": 60, "interval_seconds": 120}
 )
+blix_agitation_sched = selected_profile.get(
+    "blix_agitation_schedule",
+    {"continuous_seconds": 10, "interval_seconds": 30}
+)
 
 html_code = build_timer_html(
     enabled_steps,
@@ -677,6 +695,7 @@ html_code = build_timer_html(
     pour_lead_in=10,
     raw_steps=raw_steps,
     sounds=load_sound_data_uris(),
+    blix_agitation_schedule=blix_agitation_sched,
 )
 st.iframe(
     f"data:text/html;charset=utf-8,{urllib.parse.quote(html_code)}",

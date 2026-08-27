@@ -21,6 +21,7 @@ Every profile must include:
   "agitation_schedule": {
     "102": { "continuous_seconds": 10, "interval_seconds": 30 }
   },
+  "blix_agitation_schedule": { "continuous_seconds": 10, "interval_seconds": 30 },
   "process_steps": [
     { "step": 1, "name": "Pre-Soak (Optional)", "time": "1 min", "temp": "Developer Temp", "agitation": "None" },
     { "step": 2, "name": "Developer", "time": "dynamic", "temp": "Selected Temp", "agitation": "dynamic" },
@@ -43,6 +44,7 @@ Every profile must include:
 
 - `capacities` — film format capacity by volume
 - `agitation_by_temp` — human-readable agitation instructions by temperature
+- `blix_agitation_schedule` — agitation schedule for the Blix step. If omitted, defaults to `{ "continuous_seconds": 10, "interval_seconds": 30 }`.
 
 The filename stem (e.g. `cinestill_c41`) becomes the profile ID. The label shown in the
 selector is built from `vendor` and `process`.
