@@ -225,6 +225,7 @@ def build_timer_html(
         running,
         agitateFired,
         agitateHoldUntil,
+        pourLeadFired,
       }}));
     }} catch {{}}
   }}
@@ -239,6 +240,7 @@ def build_timer_html(
       running = state.running || false;
       agitateFired = state.agitateFired || false;
       agitateHoldUntil = state.agitateHoldUntil || null;
+      pourLeadFired = state.pourLeadFired || false;
       return true;
     }} catch {{}}
     return false;
@@ -471,12 +473,12 @@ def build_timer_html(
       let agitationText = "";
       if (agitateHoldUntil !== null && remaining > agitateHoldUntil) {{
         agitationText = "AGITATE NOW (4 inversions)";
-      }} else if (elapsed < cont) {{
-        agitationText = `Continuous agitation (${{Math.ceil(cont - elapsed)}}s)`;
+      }} else if (elapsed >= pourLeadIn && elapsed < pourLeadIn + cont) {{
+        agitationText = `Continuous agitation (${{Math.ceil(pourLeadIn + cont - elapsed)}}s)`;
         agitateFired = false;
         agitateHoldUntil = null;
       }} else {{
-        const cycle = (elapsed - cont) % activeAgitation.interval_seconds;
+        const cycle = (elapsed - pourLeadIn - cont) % activeAgitation.interval_seconds;
         const untilNext = activeAgitation.interval_seconds - cycle;
         if (untilNext <= 0.375) {{
           agitationText = "AGITATE NOW (4 inversions)";
