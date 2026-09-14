@@ -1,11 +1,39 @@
 import base64
 import json
 import os
-import urllib.parse
 import streamlit as st
 
 
-@st.cache_data
+# Red "safelight" theme for the parent Streamlit page (cockpit / metrics). The
+# timer iframe (same-origin srcdoc) injects this into window.parent.document.head
+# and toggles the `safelight-theme` class on the parent body. Defined as a plain
+# string (not an f-string) so the CSS braces stay literal.
+SAFELIGHT_CSS = '''body.safelight-theme [data-testid="stAppViewContainer"]{background:#120000 !important;}
+body.safelight-theme [data-testid="stHeader"]{background:#1f0000 !important;}
+body.safelight-theme .stMetric{background:#220000 !important;border:1px solid #5c0000 !important;}
+body.safelight-theme .stMetric label{color:#ff8a80 !important;}
+body.safelight-theme .stMetric [data-testid="stMetricValue"]{color:#ff5252 !important;}
+body.safelight-theme .stMetric [data-testid="stMetricDelta"]{color:#ff8a80 !important;}
+body.safelight-theme h1,body.safelight-theme h2,body.safelight-theme h3,body.safelight-theme p,body.safelight-theme span,body.safelight-theme label{color:#ff5252 !important;}
+body.safelight-theme div[data-testid="stWidgetLabel"] p{color:#ff5252 !important;}'''
+
+
+def load_keepalive_video_uri() -> str:
+    """Return the iOS keep-screen-awake video as a data URI.
+
+    iOS Safari has no Screen Wake Lock API; a muted/autoplay/playsInline video
+    keeps the display awake while it plays. The video is tiny (~2.3 KB). If the
+    asset is missing we return "" (the <video> simply won't play) instead of
+    crashing the app.
+    """
+    path = os.path.join(os.path.dirname(__file__), "sounds", "defaults", "keepalive.mp4")
+    try:
+        with open(path, "rb") as f:
+            return "data:video/mp4;base64," + base64.b64encode(f.read()).decode()
+    except OSError:
+        return ""
+
+
 def load_sound_data_uris():
     names = ("alert", "end_of_section", "all_done", "do_it", "empty")
     base = os.path.dirname(__file__)
@@ -14,8 +42,13 @@ def load_sound_data_uris():
         user = os.path.join(base, "sounds", f"{n}.mp3")
         default = os.path.join(base, "sounds", "defaults", f"{n}.mp3")
         path = user if os.path.exists(user) else default
-        with open(path, "rb") as f:
-            out[n] = "data:audio/mpeg;base64," + base64.b64encode(f.read()).decode()
+        try:
+            with open(path, "rb") as f:
+                out[n] = "data:audio/mpeg;base64," + base64.b64encode(f.read()).decode()
+        except OSError:
+            # Missing / corrupt sound degrades to silence instead of crashing
+            # the app. The timer JS already ignores empty/falsy entries.
+            out[n] = ""
     return out
 
 
@@ -33,46 +66,11 @@ def load_chemistry_profiles() -> dict:
 
 CHEMISTRY_PROFILES = load_chemistry_profiles()
 
-st.markdown(
-    """
-    <style>
-    body.safelight-theme [data-testid="stAppViewContainer"] { background: #120000 !important; }
-    body.safelight-theme [data-testid="stHeader"] { background: #1f0000 !important; }
-    body.safelight-theme .stMetric { background: #220000 !important; border: 1px solid #5c0000 !important; }
-    body.safelight-theme .stMetric label { color: #ff8a80 !important; }
-    body.safelight-theme .stMetric [data-testid="stMetricValue"] { color: #ff5252 !important; }
-    body.safelight-theme .stMetric [data-testid="stMetricDelta"] { color: #ff8a80 !important; }
-    body.safelight-theme h1, body.safelight-theme h2, body.safelight-theme h3, body.safelight-theme p, body.safelight-theme span, body.safelight-theme label { color: #ff5252 !important; }
-    body.safelight-theme div[data-testid="stWidgetLabel"] p { color: #ff5252 !important; }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
 
-st.markdown(
-    """
-    <script>
-    const parentWindow = window.parent;
-    if (!parentWindow.safelightBridgeAttached) {
-        parentWindow.addEventListener('message', function(e) {
-            if (e.data && e.data.type === 'TOGGLE_SAFELIGHT') {
-                if (e.data.isDark) {
-                    parentWindow.document.body.classList.add('safelight-theme');
-                } else {
-                    parentWindow.document.body.classList.remove('safelight-theme');
-                }
-                
-                parentWindow.document.querySelectorAll('iframe').forEach(f => {
-                    f.contentWindow.postMessage({ type: 'SYNC_SAFELIGHT', isDark: e.data.isDark }, '*');
-                });
-            }
-        });
-        parentWindow.safelightBridgeAttached = true;
-    }
-    </script>
-    """,
-    unsafe_allow_html=True,
-)
+# NOTE: st.markdown(unsafe_allow_html=True) does NOT execute <script> in
+# Streamlit (the Markdown proto has no unsafe_allow_javascript channel), so the
+# old safelight-bridge-on-the-parent approach was dead code. Safelight is now
+# driven entirely from the timer iframe below, whose inline <script> DOES run.
 
 st.set_page_config(
     page_title="Film Dev Timer",
@@ -84,6 +82,7 @@ st.set_page_config(
 st.session_state.setdefault("setup_locked", False)
 st.session_state.setdefault("pre_soak", True)
 st.session_state.setdefault("stabilizer", True)
+st.session_state.setdefault("safelight", False)
 st.session_state.setdefault(
     "chem_kit",
     list(CHEMISTRY_PROFILES.keys())[0] if CHEMISTRY_PROFILES else None,
@@ -131,12 +130,17 @@ def build_timer_html(
     raw_steps=None,
     sounds=None,
     blix_agitation_schedule=None,
+    safelight=False,
+    safelight_css="",
+    keepalive_video_uri="",
 ):
     steps_json = json.dumps(steps)
     agitation_json = json.dumps(agitation_schedule)
     raw_steps_json = json.dumps(raw_steps or [])
     sounds_json = json.dumps(sounds or {})
     blix_agitation_json = json.dumps(blix_agitation_schedule or {"continuous_seconds": 10, "interval_seconds": 30})
+    safelight_json = json.dumps(bool(safelight))
+    safelight_css_json = json.dumps(safelight_css)
 
     return f"""<!DOCTYPE html>
 <html>
@@ -176,6 +180,7 @@ def build_timer_html(
 </style>
 </head>
 <body>
+  <video id="keepalive" playsinline="playsinline" webkit-playsinline="webkit-playsinline" muted="muted" autoplay="autoplay" loop="loop" preload="auto" src="{keepalive_video_uri}" style="position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none"></video>
   <div class="step-header" id="stepHeader">Ready</div>
   <div class="step-subtitle" id="stepSub">Set chemistry & start when ready</div>
   <div class="timer-display timer-normal" id="timer">0:00</div>
@@ -193,13 +198,15 @@ def build_timer_html(
   <div class="roadmap" id="roadmap"></div>
 
 <script>
-  if ('wakeLock' in navigator) {{ navigator.wakeLock.request('screen').catch(() => {{}}); }}
   const steps = {steps_json};
   const agitation = {agitation_json};
   const blixAgitation = {blix_agitation_json};
   const rawSteps = {raw_steps_json};
   const pourLeadIn = {pour_lead_in};
   const SOUNDS = {sounds_json};
+  const SAFELIGHT = {safelight_json};
+  const _SAFELIGHT_CSS = {safelight_css_json};
+  const POUR_BATHS = new Set(["Developer", "Bleach & Fix (Blix)"]);
 
   let currentStep = 0;
   let remaining = steps.length ? steps[0].duration_seconds : 0;
@@ -208,42 +215,118 @@ def build_timer_html(
   let agitateFired = false;
   let agitateHoldUntil = null;
   let pourLeadFired = false;
+  let lastHintSec = null;
+  let wakeLock = null;
   const _audioCache = {{}};
+  const _keepaliveVideo = document.getElementById('keepalive');
+
+  /* --- Keep the screen on during a run (darkroom-critical) ---
+     Screen Wake Lock needs a user gesture, so it's requested from the Start-Step
+     tap (and re-armed on visibilitychange). iOS has no WakeLock API; there we
+     fall back to a muted, looped inline <video> whose playback keeps the
+     display awake. The timer is a same-origin srcdoc iframe — required, because
+     a data: URL iframe is an opaque origin on which the Wake Lock API is blocked
+     and which carries no allow="screen-wake". */
+  async function requestWakeLock() {{
+    if ('wakeLock' in navigator) {{
+      try {{
+        if (wakeLock) {{ wakeLock.removeEventListener('release', onWakeLockRelease); }}
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', onWakeLockRelease);
+        return;
+      }} catch (e) {{}}
+    }}
+    if (_keepaliveVideo) {{ _keepaliveVideo.play().catch(() => {{}}); }}
+  }}
+  function onWakeLockRelease() {{
+    if (document.visibilityState === 'visible') {{ requestWakeLock().catch(() => {{}}); }}
+  }}
+  function applySafelight(dark) {{
+    document.body.classList.toggle('safelight', dark);
+    try {{
+      const pdoc = window.parent.document;
+      pdoc.body.classList.toggle('safelight-theme', dark);
+      if (!pdoc.getElementById('film-dev-safelight-css')) {{
+        const s = pdoc.createElement('style');
+        s.id = 'film-dev-safelight-css';
+        s.textContent = _SAFELIGHT_CSS;
+        pdoc.head.appendChild(s);
+      }}
+    }} catch (e) {{}}
+  }}
+  document.addEventListener('visibilitychange', () => {{
+    if (document.visibilityState === 'visible') {{ requestWakeLock().catch(() => {{}}); }}
+  }});
 
   window.addEventListener('message', (e) => {{
     if (e.data && e.data.type === 'SYNC_SAFELIGHT') {{
-      if (e.data.isDark) document.body.classList.add('safelight');
-      else document.body.classList.remove('safelight');
+      document.body.classList.toggle('safelight', e.data.isDark);
+      try {{ window.parent.document.body.classList.toggle('safelight-theme', e.data.isDark); }} catch (e) {{}}
     }}
   }});
 
   function saveState() {{
     try {{
-      localStorage.setItem("timerState", JSON.stringify({{
+      localStorage.setItem("filmDevTimerState", JSON.stringify({{
         currentStep,
         remaining,
         running,
         agitateFired,
         agitateHoldUntil,
         pourLeadFired,
+        stepName: steps[currentStep]?.name || null,
       }}));
     }} catch {{}}
   }}
 
+  // Returns the raw persisted state object (or null). Doesn't mutate globals;
+  // reconcileState() is responsible for applying/validating it.
   function loadState() {{
     try {{
-      const raw = localStorage.getItem("timerState");
-      if (!raw) return false;
-      const state = JSON.parse(raw);
-      currentStep = state.currentStep || 0;
-      remaining = state.remaining || 0;
+      const raw = localStorage.getItem("filmDevTimerState");
+      if (!raw) return null;
+      return JSON.parse(raw);
+    }} catch {{}}
+    return null;
+  }}
+
+  // Reconcile persisted state against the freshly-built steps array so a reload
+  // (or a dev-settings change that rebuilds the iframe) never resumes a stale
+  // timer:
+  //  - If the step lineup changed (different step at the saved index, or the
+  //    saved step is gone), reset cleanly at the matching step, paused, at its
+  //    full duration. Don't auto-run a timer that no longer matches the recipe.
+  //  - If the lineup is intact, clamp remaining into [0, total] for the step so
+  //    the displayed time can never exceed the step's real duration (the old
+  //    code could show e.g. 3:30 on a step that now only runs 3:00).
+  function reconcileState() {{
+    const state = loadState();
+    currentStep = 0;
+    remaining = 0;
+    running = false;
+    agitateFired = false;
+    agitateHoldUntil = null;
+    pourLeadFired = false;
+    lastHintSec = null;
+
+    if (!state) return;
+    const idx = state.currentStep || 0;
+    const sameStep = idx < steps.length && steps[idx]?.name === state.stepName;
+    if (sameStep) {{
+      const total = steps[idx].duration_seconds || 1;
+      currentStep = idx;
+      remaining = Math.max(0, Math.min(total, state.remaining || 0));
       running = state.running || false;
       agitateFired = state.agitateFired || false;
       agitateHoldUntil = state.agitateHoldUntil || null;
       pourLeadFired = state.pourLeadFired || false;
-      return true;
-    }} catch {{}}
-    return false;
+    }} else {{
+      // Lineup changed: reset cleanly at the previously-active step (or step 0).
+      const match = steps.findIndex(s => s.name === state.stepName);
+      currentStep = match >= 0 ? match : 0;
+      remaining = steps[currentStep].duration_seconds;
+      running = false;
+    }}
   }}
 
   function getAudio(name) {{
@@ -291,19 +374,19 @@ def build_timer_html(
     const stepName = rawSteps[rawIndex].name;
     const enabledIndex = steps.findIndex(s => s.name === stepName);
     if (enabledIndex === -1) return;
-    
+
     if (intervalId) clearInterval(intervalId);
     running = false;
     currentStep = enabledIndex;
     remaining = steps[enabledIndex].duration_seconds;
     updateDisplay();
     renderRoadmap();
-    
+
     document.getElementById("pauseBtn").style.display = "none";
     document.getElementById("resumeBtn").style.display = "none";
     document.getElementById("nextBtn").style.display = "none";
     document.getElementById("startBtn").style.display = "inline-block";
-    
+
     document.getElementById("stepHeader").textContent = steps[enabledIndex].name;
     document.getElementById("stepSub").textContent = `Step ${{enabledIndex + 1}} of ${{steps.length}} (${{steps[enabledIndex].temp}})`;
     document.getElementById("cue").textContent = "";
@@ -329,6 +412,7 @@ def build_timer_html(
   function startStep() {{
     if (currentStep >= steps.length) return;
     unlockAudio();
+    requestWakeLock();
     running = true;
     if (remaining <= 0) remaining = steps[currentStep].duration_seconds;
     document.getElementById("stepHeader").textContent = steps[currentStep].name;
@@ -338,6 +422,7 @@ def build_timer_html(
     agitateFired = false;
     agitateHoldUntil = null;
     pourLeadFired = false;
+    lastHintSec = null;
     document.getElementById("startBtn").style.display = "none";
     document.getElementById("resumeBtn").style.display = "none";
     document.getElementById("nextBtn").style.display = "none";
@@ -416,6 +501,7 @@ def build_timer_html(
       agitateFired = false;
       agitateHoldUntil = null;
       pourLeadFired = false;
+      lastHintSec = null;
 
       if (steps[currentStep].name === "Stabilizer") {{
         running = false;
@@ -454,8 +540,10 @@ def build_timer_html(
         : null;
     const parts = [];
 
+    const isPourBath = pourLeadIn > 0 && POUR_BATHS.has(steps[currentStep].name);
+
     // 1. POUR OUT
-    if (pourLeadIn > 0 && remaining <= pourLeadIn && remaining > 0) {{
+    if (isPourBath && remaining <= pourLeadIn && remaining > 0) {{
       parts.push(`⚠️ POUR OUT ${{steps[currentStep].name.toUpperCase()}} NOW`);
       if (!pourLeadFired && Math.ceil(remaining) === pourLeadIn) {{
         pourLeadBeep(); pourLeadFired = true;
@@ -463,7 +551,7 @@ def build_timer_html(
     }}
 
     // 2. POURING IN
-    if (elapsed < pourLeadIn) {{
+    if (isPourBath && elapsed < pourLeadIn) {{
       parts.push(`⚠️ POURING IN ${{steps[currentStep].name.toUpperCase()}}...`);
     }}
 
@@ -471,30 +559,46 @@ def build_timer_html(
     if (activeAgitation) {{
       const cont = activeAgitation.continuous_seconds || 0;
       let agitationText = "";
-      if (agitateHoldUntil !== null && remaining > agitateHoldUntil) {{
+      // In the final pourLeadIn seconds of a pour-bath step the POUR OUT
+      // instruction owns the cue. Suppress any coincident periodic agitation
+      // so we never tell the user to invert while pouring out / winding down.
+      const inPourWindow = isPourBath && remaining <= pourLeadIn && remaining > 0;
+      if (inPourWindow) {{
+        agitationText = "";
+        agitateFired = false;
+        agitateHoldUntil = null;
+        lastHintSec = null;
+      }} else if (agitateHoldUntil !== null && remaining > agitateHoldUntil) {{
         agitationText = "AGITATE NOW (4 inversions)";
+        lastHintSec = null;
       }} else if (elapsed >= pourLeadIn && elapsed < pourLeadIn + cont) {{
         agitationText = `Continuous agitation (${{Math.ceil(pourLeadIn + cont - elapsed)}}s)`;
         agitateFired = false;
         agitateHoldUntil = null;
+        lastHintSec = null;
       }} else {{
         const cycle = (elapsed - pourLeadIn - cont) % activeAgitation.interval_seconds;
         const untilNext = activeAgitation.interval_seconds - cycle;
         if (untilNext <= 0.375) {{
           agitationText = "AGITATE NOW (4 inversions)";
+          lastHintSec = null;
           if (!agitateFired) {{
             agitateNowBeep(); agitateFired = true;
             agitateHoldUntil = remaining - 4;
           }}
         }} else if (untilNext <= 10) {{
-          agitationText = `Agitate in ${{Math.ceil(untilNext)}}s...`;
-          const sec = Math.round(untilNext);
-          if (sec >= 1 && sec <= 3 && Math.abs(untilNext - sec) < 0.2) agitateHintBeep();
+          const cueSec = Math.ceil(untilNext);
+          agitationText = `Agitate in ${{cueSec}}s...`;
+          if (cueSec >= 1 && cueSec <= 3 && cueSec !== lastHintSec) {{
+            agitateHintBeep();
+            lastHintSec = cueSec;
+          }}
           agitateFired = false;
           agitateHoldUntil = null;
         }} else {{
           agitateFired = false;
           agitateHoldUntil = null;
+          lastHintSec = null;
         }}
       }}
       if (agitationText) parts.push(agitationText);
@@ -506,10 +610,13 @@ def build_timer_html(
     updateDisplay();
   }}
 
-  loadState();
+  reconcileState();
   updateDisplay();
   renderRoadmap();
-  if (running) {{
+  applySafelight(SAFELIGHT);
+  if (running && currentStep < steps.length) {{
+    unlockAudio();
+    requestWakeLock();
     document.getElementById("startBtn").style.display = "none";
     document.getElementById("resumeBtn").style.display = "none";
     document.getElementById("nextBtn").style.display = "none";
@@ -594,35 +701,7 @@ with st.container(border=True):
         with st.container(horizontal=True, vertical_alignment="center"):
             st.toggle("Pre-soak", key="pre_soak", disabled=st.session_state.setup_locked)
             st.toggle("Stabilizer", key="stabilizer", disabled=st.session_state.setup_locked)
-            
-            st.markdown(
-                """
-                <style>
-                  body { margin: 0; font-family: "Source Sans Pro", sans-serif; color: #fafafa; display: flex; align-items: center; height: 100%; background: transparent; }
-                  .switch { position: relative; display: inline-block; width: 34px; height: 20px; margin-right: 10px; }
-                  .switch input { opacity: 0; width: 0; height: 0; }
-                  .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: rgba(255, 255, 255, 0.2); border-radius: 20px; transition: .2s; }
-                  .slider:before { position: absolute; content: ""; height: 14px; width: 14px; left: 3px; bottom: 3px; background-color: white; border-radius: 50%; transition: .2s; }
-                  input:checked + .slider { background-color: #ff5252; }
-                  input:checked + .slider:before { transform: translateX(14px); }
-                  label { cursor: pointer; font-size: 14px; user-select: none; display: flex; align-items: center; }
-                </style>
-                <label>
-                  <div class="switch">
-                    <input type="checkbox" id="sfToggle" onclick="toggle()">
-                    <span class="slider"></span>
-                  </div>
-                  Safelight
-                </label>
-                <script>
-                  function toggle() {
-                    const isDark = document.getElementById('sfToggle').checked;
-                    window.parent.postMessage({ type: 'TOGGLE_SAFELIGHT', isDark }, '*');
-                  }
-                </script>
-                """,
-                unsafe_allow_html=True,
-            )
+            st.toggle("Safelight mode", key="safelight", disabled=st.session_state.setup_locked)
 
     lock_c1, lock_c2, lock_c3 = st.columns([4, 2, 2])
     with lock_c3:
@@ -698,9 +777,22 @@ html_code = build_timer_html(
     raw_steps=raw_steps,
     sounds=load_sound_data_uris(),
     blix_agitation_schedule=blix_agitation_sched,
+    safelight=st.session_state.safelight,
+    safelight_css=SAFELIGHT_CSS,
+    keepalive_video_uri=load_keepalive_video_uri(),
 )
 st.iframe(
-    f"data:text/html;charset=utf-8,{urllib.parse.quote(html_code)}",
+    html_code,
     height=420,
     width="stretch",
 )
+
+# On small/portrait screens the fixed-height timer can push content below the
+# fold; remind tablet users to disable auto-lock so the darkroom timer is
+# always visible and the screen never sleeps mid-step.
+if st.session_state.safelight and not st.session_state.setup_locked:
+    st.caption(
+        "💡 **Darkroom tip:** keep the screen on. On iPad set "
+        "Settings → Display & Brightness → Auto-Lock → Never. "
+        "The timer also holds a wake lock during a run where supported."
+    )
